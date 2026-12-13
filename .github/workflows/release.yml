@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   guard:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
@@ -24,7 +24,7 @@ jobs:
       tag: ${{ steps.validate.outputs.tag }}
       version: ${{ steps.validate.outputs.version }}
       notes: ${{ steps.validate.outputs.notes }}
-      platforms: ${{ steps.validate.outputs.platforms }}
+      expected_files: ${{ steps.validate.outputs.expected_files }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,19 +37,20 @@ jobs:
           set -euo pipefail
 
           tag="$GITHUB_REF_NAME"
-          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-            echo "Tag ${tag} is not valid semver (expected vX.Y.Z or vX.Y.Z-prerelease)." >&2
+          version="${tag#v}"
+          if [[ "$tag" != "v${version}" || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag ${tag} is not valid stable semver (expected vX.Y.Z)." >&2
             exit 1
           fi
 
-          version="${tag#v}"
           manifest_version="$(jq -r '.version // empty' manifest.json)"
           if [ "$version" != "$manifest_version" ]; then
             echo "Tag ${tag} does not match manifest.json version ${manifest_version}." >&2
             exit 1
           fi
 
-          if ! git rev-list --first-parent refs/remotes/origin/main | grep -Fxq "$GITHUB_SHA"; then
+          git rev-list --first-parent refs/remotes/origin/main > "$RUNNER_TEMP/main-commits.txt"
+          if ! grep -Fxq "$GITHUB_SHA" "$RUNNER_TEMP/main-commits.txt"; then
             echo "Tag ${tag} (${GITHUB_SHA}) is not on origin/main first-parent history." >&2
             exit 1
           fi
@@ -62,22 +63,25 @@ jobs:
             exit 1
           fi
 
-          platforms="$(jq -er '
+          expected_files="$(jq -er '
             (.supported_platforms // []) as $p
             | if ($p | length) == 0 then error("no supported_platforms") else . end
             | [$p[] | "\(.os)/\(.arch)"]
             | if (length != (unique | length)) then error("duplicate supported_platforms") else . end
-            | map(if test("^[a-z0-9]+/[a-z0-9]+$") then . else error("invalid platform: " + .) end)
-            | sort
-            | join(" ")
-          ' manifest.json)"
+            | .[]
+            | if test("^[a-z0-9]+/[a-z0-9]+$") then "plugin-" + sub("/"; "-") else error("invalid platform: " + .) end
+          ' manifest.json | LC_ALL=C sort | paste -sd ' ' -)"
+          if [ -z "$expected_files" ]; then
+            echo "Expected file list is empty." >&2
+            exit 1
+          fi
 
           notes_b64="$(base64 -w0 < "$RUNNER_TEMP/notes.md")"
           {
             printf 'tag=%s\n' "$tag"
             printf 'version=%s\n' "$version"
             printf 'notes=%s\n' "$notes_b64"
-            printf 'platforms=%s\n' "$platforms"
+            printf 'expected_files=%s\n' "$expected_files"
           } >> "$GITHUB_OUTPUT"
 
   checks:
@@ -93,7 +97,7 @@ jobs:
     needs:
       - guard
       - checks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
@@ -101,6 +105,7 @@ jobs:
       checksums: ${{ steps.checksums.outputs.checksums }}
     env:
       GOWORK: off
+      GOTOOLCHAIN: local
       GOFLAGS: -mod=readonly
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -109,8 +114,7 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '>=1.27 <1.28'
-          check-latest: true
+          go-version-file: go.mod
           cache: false
 
       - name: Build every platform twice and verify reproducibility
@@ -148,7 +152,7 @@ jobs:
     needs:
       - guard
       - build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
@@ -161,7 +165,7 @@ jobs:
       - name: Validate checksums against manifest platforms
         env:
           CHECKSUMS_B64: ${{ needs.build.outputs.checksums }}
-          PLATFORMS: ${{ needs.guard.outputs.platforms }}
+          EXPECTED_FILES: ${{ needs.guard.outputs.expected_files }}
         run: |
           set -euo pipefail
           printf '%s' "$CHECKSUMS_B64" | base64 -d > "$RUNNER_TEMP/checksums.txt"
@@ -170,19 +174,16 @@ jobs:
             exit 1
           fi
 
-          IFS=' ' read -ra platform_list <<< "$PLATFORMS"
-          if [ "${#platform_list[@]}" -eq 0 ]; then
-            echo "Expected platform list is empty." >&2
+          IFS=' ' read -ra expected <<< "$EXPECTED_FILES"
+          if [ "${#expected[@]}" -eq 0 ]; then
+            echo "Expected file list is empty." >&2
             exit 1
           fi
-
-          expected=()
-          for p in "${platform_list[@]}"; do
-            if [[ ! "$p" =~ ^[a-z0-9]+/[a-z0-9]+$ ]]; then
-              echo "Invalid platform entry: ${p}" >&2
+          for f in "${expected[@]}"; do
+            if [[ ! "$f" =~ ^plugin-[a-z0-9]+-[a-z0-9]+$ ]]; then
+              echo "Invalid expected file entry: ${f}" >&2
               exit 1
             fi
-            expected+=("plugin-${p/\//-}")
           done
           expected_sorted="$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)"
 
@@ -229,12 +230,13 @@ jobs:
       - guard
       - build
       - attest
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     env:
       GOWORK: off
+      GOTOOLCHAIN: local
       GOFLAGS: -mod=readonly
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -243,8 +245,7 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '>=1.27 <1.28'
-          check-latest: true
+          go-version-file: go.mod
           cache: false
 
       - name: Download release binaries
@@ -268,15 +269,15 @@ jobs:
       - name: Verify downloaded binaries, checksums, and provenance attestations
         env:
           GH_TOKEN: ${{ github.token }}
-          PLATFORMS: ${{ needs.guard.outputs.platforms }}
+          EXPECTED_FILES: ${{ needs.guard.outputs.expected_files }}
           TAG: ${{ needs.guard.outputs.tag }}
         run: |
           set -euo pipefail
-          IFS=' ' read -ra platform_list <<< "$PLATFORMS"
-          expected=()
-          for p in "${platform_list[@]}"; do
-            expected+=("plugin-${p/\//-}")
-          done
+          IFS=' ' read -ra expected <<< "$EXPECTED_FILES"
+          if [ "${#expected[@]}" -eq 0 ]; then
+            echo "Expected file list is empty." >&2
+            exit 1
+          fi
           expected_sorted="$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)"
 
           if [ -n "$(find dist -mindepth 1 ! -type f)" ]; then
@@ -331,7 +332,7 @@ jobs:
     needs:
       - guard
       - release
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
