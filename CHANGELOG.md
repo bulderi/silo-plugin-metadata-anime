@@ -3,6 +3,23 @@
 Notable changes to Anime Metadata (AniList & MAL) for Silo. Versions follow
 `version` in `manifest.json`, and each release is tagged `v<version>`.
 
+## 1.0.0 — 2026-12-13
+
+First stable release.
+
+- Built with Go 1.27.5 and updated dependencies (`google.golang.org/grpc`
+  v1.86.0, `golang.org/x/net` v0.65.0, `golang.org/x/sys` v0.51.0,
+  `golang.org/x/text` v0.45.0), resolving Go standard library and `x/net`
+  security advisories.
+- Confined release index generation file access with `os.OpenRoot`, added
+  bounds-checked `int32` conversions, tightened error wrapping, and hardened
+  URL, header, rate-limit, and MAL Client ID redaction handling with parser
+  fuzz tests and negative security tests.
+- Hardened CI and release workflows with `govulncheck`, `golangci-lint` v2
+  configuration, `actionlint`, `zizmor`, Dependabot, reproducible
+  double-build checksum verification, and isolated Sigstore-verified release
+  publishing (`guard` → `build` → `attest` → `release`).
+
 ## 0.1.0 — 2026-12-13
 
 First release.
