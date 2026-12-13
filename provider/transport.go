@@ -91,11 +91,11 @@ func redactSecret(msg, secret string) string {
 		}
 		return cmp.Compare(a, b)
 	})
-	out := msg
+	pairs := make([]string, 0, len(variants)*2)
 	for _, v := range variants {
-		out = strings.ReplaceAll(out, v, "[REDACTED]")
+		pairs = append(pairs, v, "[REDACTED]")
 	}
-	return out
+	return strings.NewReplacer(pairs...).Replace(msg)
 }
 
 // pauseGate tracks a monotonic rate-limit pause window and logs each pause

@@ -2,7 +2,7 @@
 
 BINARY=plugin
 PLATFORMS ?= $(shell jq -r '.supported_platforms[] | "\(.os)/\(.arch)"' manifest.json)
-VERSION ?= $(shell jq -r '.version' manifest.json)
+VERSION ?= $(shell jq -r '.version // empty' manifest.json)
 LDFLAGS=-s -w -X main.version=$(VERSION)
 
 build:

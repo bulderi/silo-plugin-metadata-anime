@@ -227,6 +227,18 @@ func TestRedactSecretCoversRawQueryAndPathEncoding(t *testing.T) {
 		}
 	})
 
+	t.Run("secret substring of redacted marker does not re-match", func(t *testing.T) {
+		t.Parallel()
+		for _, secret := range []string{"[", "[R", "ED]"} {
+			msg := "raw=" + secret + " query=" + url.QueryEscape(secret) + " path=" + url.PathEscape(secret)
+			got := redactSecret(msg, secret)
+			want := "raw=[REDACTED] query=[REDACTED] path=[REDACTED]"
+			if got != want {
+				t.Fatalf("redactSecret(%q) = %q, want %q", secret, got, want)
+			}
+		}
+	})
+
 	t.Run("empty secret leaves message unchanged", func(t *testing.T) {
 		t.Parallel()
 		const msg = "unchanged error message"

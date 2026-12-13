@@ -153,8 +153,8 @@ func (c *MALClient) Fetch(ctx context.Context, malID int, clientID string) (*MAL
 		return nil, err
 	}
 	clientID = strings.TrimSpace(clientID)
-	if clientID != "" && !isValidHeaderSecret(clientID) {
-		return nil, fmt.Errorf("%w: MAL API invalid client ID", ErrKeyRejected)
+	if err := validateClientID(clientID, "MAL API"); err != nil {
+		return nil, err
 	}
 	key := malCacheKey{id: malID, official: clientID != ""}
 
@@ -183,9 +183,16 @@ func (c *MALClient) Fetch(ctx context.Context, malID int, clientID string) (*MAL
 	return media, nil
 }
 
-func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter, clientID, label string) ([]byte, bool, error) {
+func validateClientID(clientID, label string) error {
 	if clientID != "" && !isValidHeaderSecret(clientID) {
-		return nil, false, fmt.Errorf("%w: %s invalid client ID", ErrKeyRejected, label)
+		return fmt.Errorf("%w: %s invalid client ID", ErrKeyRejected, label)
+	}
+	return nil
+}
+
+func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter, clientID, label string) ([]byte, bool, error) {
+	if err := validateClientID(clientID, label); err != nil {
+		return nil, false, err
 	}
 	if err := c.gate.check(c.now()); err != nil {
 		return nil, false, err
