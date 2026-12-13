@@ -185,7 +185,10 @@ func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter
 		return nil, false, err
 	}
 	if err := limiter.Wait(ctx); err != nil {
-		return nil, false, wrapWaitError(ctx, err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
+		return nil, false, fmt.Errorf("%w: %v", ErrRateLimited, err)
 	}
 	// Re-check pause after waking from limiter.Wait so queued requests never
 	// hit an upstream that just returned HTTP 429.

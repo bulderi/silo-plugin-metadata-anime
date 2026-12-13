@@ -656,19 +656,3 @@ func (c *AniListClient) observeRateHeaders(h http.Header) {
 		c.setCooldownUntil(now.Add(anilistSoftCooldown))
 	}
 }
-
-func parseRetryAfter(raw string, now time.Time, fallback time.Duration) time.Duration {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return fallback
-	}
-	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if at, err := http.ParseTime(raw); err == nil {
-		if d := at.Sub(now); d > 0 {
-			return d
-		}
-	}
-	return fallback
-}

@@ -1,11 +1,11 @@
 package provider
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,18 +35,20 @@ func confinedCheckRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// wrapWaitError maps rate-limiter wait errors cleanly: caller cancellations and
-// deadlines stay context errors (mapped to Canceled / DeadlineExceeded at the
-// gRPC boundary), while rate.Limiter refusing a wait that exceeds the deadline
-// without ctx being done maps to ErrRateLimited.
-func wrapWaitError(ctx context.Context, err error) error {
-	if err == nil {
-		return nil
+func parseRetryAfter(raw string, now time.Time, fallback time.Duration) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
 	}
-	return fmt.Errorf("%w: %v", ErrRateLimited, err)
+	if at, err := http.ParseTime(raw); err == nil {
+		if d := at.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return fallback
 }
 
 // pauseGate tracks a monotonic rate-limit pause window and logs each pause

@@ -47,13 +47,6 @@ func WithMALClient(m *MALClient) ClientOption {
 	}
 }
 
-// WithConfig sets the initial Config.
-func WithConfig(cfg Config) ClientOption {
-	return func(c *Client) {
-		c.cfg = cfg.Normalize()
-	}
-}
-
 // WithUserAgent sets the User-Agent on default sub-clients.
 func WithUserAgent(ua string) ClientOption {
 	return func(c *Client) {
