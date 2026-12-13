@@ -1,0 +1,525 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	publicmanifest "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
+
+	"github.com/bulderi/silo-plugin-metadata-anime/provider"
+)
+
+const testMainFribbJSON = `[
+  {
+    "type": "TV",
+    "anidb_id": 1001,
+    "anilist_id": 2001,
+    "mal_id": 3001,
+    "tvdb_id": 70001,
+    "themoviedb_id": {"tv": 80001},
+    "imdb_id": ["tt1000001"],
+    "season": {"tvdb": 1, "tmdb": 1}
+  },
+  {
+    "type": "TV",
+    "anidb_id": 1002,
+    "anilist_id": 2002,
+    "mal_id": 3002,
+    "tvdb_id": 70001,
+    "themoviedb_id": {"tv": 80001},
+    "imdb_id": ["tt1000001"],
+    "season": {"tvdb": 2, "tmdb": 2}
+  },
+  {
+    "type": "MOVIE",
+    "anidb_id": 1100,
+    "anilist_id": 2100,
+    "mal_id": 3100,
+    "themoviedb_id": {"movie": [90100]},
+    "imdb_id": ["tt2000100"]
+  }
+]`
+
+func mustStruct(t *testing.T, value map[string]any) *structpb.Struct {
+	t.Helper()
+	result, err := structpb.NewStruct(value)
+	if err != nil {
+		t.Fatalf("structpb.NewStruct() error = %v", err)
+	}
+	return result
+}
+
+func newTestMetadataServer(t *testing.T, anilistStatus int, anilistBody string, malStatus int, malBody string) (*metadataServer, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+
+	mapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(testMainFribbJSON))
+	}))
+	t.Cleanup(mapSrv.Close)
+
+	var alHits atomic.Int32
+	alSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		alHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(anilistStatus)
+		_, _ = w.Write([]byte(anilistBody))
+	}))
+	t.Cleanup(alSrv.Close)
+
+	var malHits atomic.Int32
+	malSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		malHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(malStatus)
+		_, _ = w.Write([]byte(malBody))
+	}))
+	t.Cleanup(malSrv.Close)
+
+	client := provider.NewClient(
+		provider.WithMapper(provider.NewIDMapper(
+			provider.WithMappingURL(mapSrv.URL),
+			provider.WithMappingHTTPClient(mapSrv.Client()),
+			provider.WithMappingCachePath(""),
+			provider.WithMappingMinEntries(1),
+		)),
+		provider.WithAniListClient(provider.NewAniListClient(
+			provider.WithAniListEndpoint(alSrv.URL),
+			provider.WithAniListHTTPClient(alSrv.Client()),
+			provider.WithAniListBatchWindow(5*time.Millisecond),
+		)),
+		provider.WithMALClient(provider.NewMALClient(
+			provider.WithJikanBaseURL(malSrv.URL),
+			provider.WithMALBaseURL(malSrv.URL),
+			provider.WithMALHTTPClient(malSrv.Client()),
+		)),
+	)
+	return &metadataServer{client: client}, &alHits, &malHits
+}
+
+func TestManifestContract(t *testing.T) {
+	t.Parallel()
+
+	manifest, err := publicmanifest.LoadWithChecksum(manifestJSON, version)
+	if err != nil {
+		t.Fatalf("LoadWithChecksum() error = %v", err)
+	}
+	if got, want := manifest.GetPluginId(), "bulderi.anime-metadata"; got != want {
+		t.Fatalf("plugin_id = %q, want %q", got, want)
+	}
+	if got := manifest.GetChecksum(); got == "" || got == "__CHECKSUM__" {
+		t.Fatalf("checksum = %q, want running binary sha256", got)
+	}
+
+	capabilities := manifest.GetCapabilities()
+	if len(capabilities) != 1 {
+		t.Fatalf("capabilities count = %d, want 1", len(capabilities))
+	}
+	cap := capabilities[0]
+	if got, want := cap.GetType(), "metadata_provider.v1"; got != want {
+		t.Fatalf("capability type = %q, want %q", got, want)
+	}
+	if got, want := cap.GetId(), "anime"; got != want {
+		t.Fatalf("capability id = %q, want %q", got, want)
+	}
+
+	meta := cap.GetMetadata().AsMap()
+	if want := []any{"tvdb", "tmdb", "imdb"}; !reflect.DeepEqual(meta["lookup_provider_ids"], want) {
+		t.Fatalf("lookup_provider_ids = %v, want %v", meta["lookup_provider_ids"], want)
+	}
+	if got, want := meta["lookup_images"], true; got != want {
+		t.Fatalf("lookup_images = %v, want %v", got, want)
+	}
+	if got, want := meta["bulk_lookup_limit"], float64(50); got != want {
+		t.Fatalf("bulk_lookup_limit = %v, want %v", got, want)
+	}
+	if want := map[string]any{"movie": float64(9), "series": float64(9), "season": float64(9)}; !reflect.DeepEqual(meta["default_priority"], want) {
+		t.Fatalf("default_priority = %v, want %v", meta["default_priority"], want)
+	}
+
+	ratingSources, ok := meta["rating_sources"].([]any)
+	if !ok {
+		t.Fatalf("rating_sources missing: %v", meta)
+	}
+	if len(ratingSources) > 8 {
+		t.Fatalf("rating_sources has %d entries, want <= 8", len(ratingSources))
+	}
+	var declaredIDs []string
+	for _, raw := range ratingSources {
+		entry, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatalf("rating_sources entry = %v, want object", raw)
+		}
+		id, _ := entry["id"].(string)
+		declaredIDs = append(declaredIDs, id)
+		if name, _ := entry["name"].(string); name == "" || utf8.RuneCountInString(name) > 24 {
+			t.Fatalf("rating_sources[%q] name = %q, want 1-24 chars", id, name)
+		}
+		if label, _ := entry["label"].(string); utf8.RuneCountInString(label) > 60 {
+			t.Fatalf("rating_sources[%q] label = %q, want <= 60 chars", id, label)
+		}
+		if scale, _ := entry["scale"].(float64); scale <= 0 || scale > 100 {
+			t.Fatalf("rating_sources[%q] scale = %v, want within (0, 100]", id, entry["scale"])
+		}
+	}
+	slices.Sort(declaredIDs)
+	if want := provider.RatingSourceKeys(); !reflect.DeepEqual(declaredIDs, want) {
+		t.Fatalf("declared rating_sources = %v, want %v", declaredIDs, want)
+	}
+
+	schemas := manifest.GetGlobalConfigSchema()
+	if len(schemas) != 2 {
+		t.Fatalf("global_config_schema count = %d, want 2", len(schemas))
+	}
+	if schemas[0].GetKey() != "sources" || schemas[0].GetRequired() {
+		t.Fatalf("schema[0] = (%q, required=%v), want (sources, false)", schemas[0].GetKey(), schemas[0].GetRequired())
+	}
+	if schemas[1].GetKey() != "enrichment" || schemas[1].GetRequired() {
+		t.Fatalf("schema[1] = (%q, required=%v), want (enrichment, false)", schemas[1].GetKey(), schemas[1].GetRequired())
+	}
+}
+
+func TestManifestPresentation(t *testing.T) {
+	t.Parallel()
+
+	manifest, err := publicmanifest.Load(manifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := publicmanifest.ValidateCatalogPresentation(manifest, "https://github.com/bulderi/silo-plugin-metadata-anime"); err != nil {
+		t.Fatalf("ValidateCatalogPresentation() error = %v", err)
+	}
+	pres := manifest.GetPresentation()
+	if got, want := pres.GetPublisherName(), "bulderi"; got != want {
+		t.Errorf("publisher_name = %q, want %q", got, want)
+	}
+	if got, want := pres.GetChangelogUrl(), "https://github.com/bulderi/silo-plugin-metadata-anime/releases"; got != want {
+		t.Errorf("changelog_url = %q, want %q", got, want)
+	}
+	if got, want := pres.GetLicenseSpdx(), "AGPL-3.0-only"; got != want {
+		t.Errorf("license_spdx = %q, want %q", got, want)
+	}
+}
+
+func TestGetMetadataEndToEndAndEmptyProviderIDs(t *testing.T) {
+	t.Parallel()
+
+	alBody, err := json.Marshal(map[string]any{
+		"data": map[string]any{
+			"Page": map[string]any{
+				"media": []map[string]any{
+					{
+						"id":              2100,
+						"idMal":           3100,
+						"format":          "MOVIE",
+						"status":          "FINISHED",
+						"seasonYear":      1997,
+						"startDate":       map[string]any{"year": 1997, "month": 7, "day": 12},
+						"duration":        134,
+						"countryOfOrigin": "JP",
+						"averageScore":    86,
+						"stats": map[string]any{
+							"scoreDistribution": []map[string]any{{"score": 86, "amount": 180000}},
+						},
+						"title": map[string]any{
+							"romaji":  "Mononoke Hime",
+							"english": "Princess Mononoke",
+							"native":  "もののけ姫",
+						},
+						"genres": []string{"Action", "Fantasy"},
+						"tags":   []map[string]any{{"name": "Environmental", "rank": 94}},
+						"studios": map[string]any{
+							"edges": []map[string]any{
+								{"isMain": true, "node": map[string]any{"name": "Studio Ghibli", "isAnimationStudio": true}},
+							},
+						},
+						"coverImage": map[string]any{"extraLarge": "https://s4.anilist.co/movie.jpg"},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ms, _, _ := newTestMetadataServer(t, http.StatusOK, string(alBody), http.StatusNotFound, "")
+	resp, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
+		ItemType:    "movie",
+		ProviderIds: mustStruct(t, map[string]any{"tmdb": "90100"}),
+	})
+	if err != nil {
+		t.Fatalf("GetMetadata() error = %v", err)
+	}
+	item := resp.GetItem()
+	if item == nil {
+		t.Fatal("GetMetadata() returned nil item")
+	}
+
+	// Enrichment-only contract: never return identity fields or overwrite primary Title.
+	if item.GetProviderId() != "" {
+		t.Fatalf("ProviderId = %q, want empty", item.GetProviderId())
+	}
+	if item.GetProviderIds() != nil {
+		t.Fatalf("ProviderIds = %v, want nil", item.GetProviderIds().AsMap())
+	}
+	if item.GetTitle() != "" {
+		t.Fatalf("Title = %q, want empty", item.GetTitle())
+	}
+
+	wantRatings := map[string]any{
+		"sources": map[string]any{
+			"anilist": map[string]any{"score": float64(86), "votes": float64(180000)},
+		},
+	}
+	if got := item.GetRatings().AsMap(); !reflect.DeepEqual(got, wantRatings) {
+		t.Fatalf("Ratings = %v, want %v", got, wantRatings)
+	}
+	wantMeta := map[string]any{"keywords": []any{"Environmental"}}
+	if got := item.GetMetadata().AsMap(); !reflect.DeepEqual(got, wantMeta) {
+		t.Fatalf("Metadata = %v, want %v", got, wantMeta)
+	}
+	if want := []string{"Studio Ghibli"}; !reflect.DeepEqual(item.GetStudios(), want) {
+		t.Fatalf("Studios = %v, want %v", item.GetStudios(), want)
+	}
+	if item.GetPosterPath() != "https://s4.anilist.co/movie.jpg" || item.GetBackdropPath() != "" {
+		t.Fatalf("artwork: poster=%q backdrop=%q", item.GetPosterPath(), item.GetBackdropPath())
+	}
+}
+
+func TestGetMetadataNonAnimeAndGetImagesRPC(t *testing.T) {
+	t.Parallel()
+
+	alBody, err := json.Marshal(map[string]any{
+		"data": map[string]any{
+			"Page": map[string]any{
+				"media": []map[string]any{
+					{
+						"id":          2001,
+						"coverImage":  map[string]any{"extraLarge": "https://s4.anilist.co/s1.jpg"},
+						"bannerImage": "https://s4.anilist.co/s1-banner.jpg",
+					},
+					{
+						"id":         2002,
+						"coverImage": map[string]any{"extraLarge": "https://s4.anilist.co/s2.jpg"},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ms, alHits, malHits := newTestMetadataServer(t, http.StatusOK, string(alBody), http.StatusNotFound, "")
+	ctx := context.Background()
+
+	// Non-anime title returns OK with nil Item and zero upstream calls.
+	nonAnimeResp, err := ms.GetMetadata(ctx, &pluginv1.GetMetadataRequest{
+		ItemType:    "movie",
+		ProviderIds: mustStruct(t, map[string]any{"tmdb": "578", "imdb": "tt0073195"}),
+	})
+	if err != nil {
+		t.Fatalf("GetMetadata(non-anime) error = %v", err)
+	}
+	if nonAnimeResp.GetItem() != nil {
+		t.Fatalf("GetMetadata(non-anime) item = %v, want nil", nonAnimeResp.GetItem())
+	}
+	if alHits.Load() != 0 || malHits.Load() != 0 {
+		t.Fatalf("non-anime made upstream calls: anilist=%d mal=%d", alHits.Load(), malHits.Load())
+	}
+
+	// GetImages for season 2 maps SeasonNumber on both request and response records.
+	s2 := int32(2)
+	imgResp, err := ms.GetImages(ctx, &pluginv1.GetImagesRequest{
+		ItemType:     "series",
+		ProviderIds:  mustStruct(t, map[string]any{"tvdb": "70001"}),
+		SeasonNumber: &s2,
+	})
+	if err != nil {
+		t.Fatalf("GetImages(s2) error = %v", err)
+	}
+	imgs := imgResp.GetImages()
+	if len(imgs) != 1 || imgs[0].GetUrl() != "https://s4.anilist.co/s2.jpg" || imgs[0].SeasonNumber == nil || imgs[0].GetSeasonNumber() != 2 {
+		t.Fatalf("GetImages(s2) = %+v, want season 2 poster", imgs)
+	}
+}
+
+func TestGetMetadataGRPCStatusCodes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		entries   []*pluginv1.ConfigEntry
+		alStatus  int
+		alBody    string
+		malStatus int
+		malBody   string
+		wantCode  codes.Code
+	}{
+		{
+			name:     "AniList 429 -> ResourceExhausted",
+			alStatus: http.StatusTooManyRequests,
+			alBody:   `{}`,
+			wantCode: codes.ResourceExhausted,
+		},
+		{
+			name:     "AniList 503 -> Unavailable",
+			alStatus: http.StatusServiceUnavailable,
+			alBody:   `down`,
+			wantCode: codes.Unavailable,
+		},
+		{
+			name:     "AniList garbled JSON -> Internal",
+			alStatus: http.StatusOK,
+			alBody:   `<html>nope</html>`,
+			wantCode: codes.Internal,
+		},
+		{
+			name: "MAL 401 rejected client ID -> Unauthenticated",
+			entries: []*pluginv1.ConfigEntry{{
+				Key:   "sources",
+				Value: mustStruct(t, map[string]any{"anilist": false, "mal_client_id": "bad-id"}),
+			}},
+			alStatus:  http.StatusOK,
+			alBody:    `{}`,
+			malStatus: http.StatusUnauthorized,
+			malBody:   `{"error":"invalid_client"}`,
+			wantCode:  codes.Unauthenticated,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ms, _, _ := newTestMetadataServer(t, tt.alStatus, tt.alBody, tt.malStatus, tt.malBody)
+			if err := ms.configure(context.Background(), tt.entries); err != nil {
+				t.Fatalf("configure() error = %v", err)
+			}
+			_, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
+				ItemType:    "movie",
+				ProviderIds: mustStruct(t, map[string]any{"tmdb": "90100"}),
+			})
+			if got := status.Code(err); got != tt.wantCode {
+				t.Fatalf("GetMetadata() status = %v (%v), want %v", got, err, tt.wantCode)
+			}
+		})
+	}
+}
+
+func TestConfigFromEntries(t *testing.T) {
+	t.Parallel()
+
+	// Empty entries yield zero-setup defaults.
+	def := configFromEntries(nil)
+	if !def.EnableAniList || def.EnableJikan || def.MALClientID != "" || !def.IncludeTags || def.MinTagRank != 60 || !def.HideSpoilerTags || def.MaxTags != 15 || def.MultiSeasonRating != provider.MultiSeasonWeighted {
+		t.Fatalf("unexpected defaults: %+v", def)
+	}
+
+	// Custom entries including trimming, range clamping, and nil entry skipping.
+	entries := []*pluginv1.ConfigEntry{
+		nil,
+		{Key: "unknown", Value: mustStruct(t, map[string]any{"anilist": false})},
+		{
+			Key: "sources",
+			Value: mustStruct(t, map[string]any{
+				"anilist":       false,
+				"mal_jikan":     true,
+				"mal_client_id": "  client-123  ",
+			}),
+		},
+		{
+			Key: "enrichment",
+			Value: mustStruct(t, map[string]any{
+				"include_tags":        false,
+				"min_tag_rank":        float64(150), // clamped to 100
+				"hide_spoiler_tags":   false,
+				"max_tags":            float64(-5), // clamped to 0
+				"include_studios":     false,
+				"include_artwork":     false,
+				"include_people":      false,
+				"include_trailers":    false,
+				"multi_season_rating": "first_season",
+			}),
+		},
+	}
+	got := configFromEntries(entries)
+	want := provider.Config{
+		EnableAniList:     false,
+		EnableJikan:       true,
+		MALClientID:       "client-123",
+		IncludeTags:       false,
+		MinTagRank:        100,
+		HideSpoilerTags:   false,
+		MaxTags:           0,
+		IncludeStudios:    false,
+		IncludeArtwork:    false,
+		IncludePeople:     false,
+		IncludeTrailers:   false,
+		MultiSeasonRating: provider.MultiSeasonFirstSeason,
+	}
+	if got != want {
+		t.Fatalf("configFromEntries() = %+v, want %+v", got, want)
+	}
+}
+
+func TestUnsupportedRPCsAndImageResolvers(t *testing.T) {
+	t.Parallel()
+
+	ms, alHits, malHits := newTestMetadataServer(t, http.StatusOK, `{"data":{"Page":{"media":[]}}}`, http.StatusOK, `{}`)
+	ctx := context.Background()
+	ids := mustStruct(t, map[string]any{"tvdb": "70001"})
+
+	searchResp, err := ms.Search(ctx, &pluginv1.SearchMetadataRequest{Query: "Black Knight", ItemType: "series"})
+	if err != nil || len(searchResp.GetResults()) != 0 {
+		t.Fatalf("Search() = (%+v, %v), want empty", searchResp, err)
+	}
+	seasonsResp, err := ms.GetSeasons(ctx, &pluginv1.GetSeasonsRequest{ProviderIds: ids})
+	if err != nil || len(seasonsResp.GetSeasons()) != 0 {
+		t.Fatalf("GetSeasons() = (%+v, %v), want empty", seasonsResp, err)
+	}
+	episodesResp, err := ms.GetEpisodes(ctx, &pluginv1.GetEpisodesRequest{ProviderIds: ids, SeasonNumber: 1})
+	if err != nil || len(episodesResp.GetEpisodes()) != 0 {
+		t.Fatalf("GetEpisodes() = (%+v, %v), want empty", episodesResp, err)
+	}
+	personResp, err := ms.GetPersonDetail(ctx, &pluginv1.GetPersonDetailRequest{ProviderIds: ids})
+	if err != nil || personResp.GetPerson() != nil {
+		t.Fatalf("GetPersonDetail() = (%+v, %v), want empty", personResp, err)
+	}
+
+	singleOK, err := ms.ResolveImageURL(ctx, &pluginv1.ResolveImageURLRequest{Path: "https://s4.anilist.co/poster.jpg"})
+	if err != nil || singleOK.GetUrl() != "https://s4.anilist.co/poster.jpg" {
+		t.Fatalf("ResolveImageURL(https) = (%q, %v)", singleOK.GetUrl(), err)
+	}
+	singleRel, err := ms.ResolveImageURL(ctx, &pluginv1.ResolveImageURLRequest{Path: "anime://poster.jpg"})
+	if err != nil || singleRel.GetUrl() != "" {
+		t.Fatalf("ResolveImageURL(non-https) = (%q, %v), want empty", singleRel.GetUrl(), err)
+	}
+
+	batch, err := ms.ResolveImageURLs(ctx, &pluginv1.ResolveImageURLsRequest{
+		Paths: []string{"https://s4.anilist.co/a.jpg", "http://insecure.example/b.jpg", "relative.jpg"},
+	})
+	if err != nil {
+		t.Fatalf("ResolveImageURLs() error = %v", err)
+	}
+	wantURLs := map[string]string{"https://s4.anilist.co/a.jpg": "https://s4.anilist.co/a.jpg"}
+	if !reflect.DeepEqual(batch.GetUrls(), wantURLs) {
+		t.Fatalf("ResolveImageURLs() = %v, want %v", batch.GetUrls(), wantURLs)
+	}
+
+	if alHits.Load() != 0 || malHits.Load() != 0 {
+		t.Fatalf("unsupported RPCs made upstream calls: anilist=%d mal=%d", alHits.Load(), malHits.Load())
+	}
+}

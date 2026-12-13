@@ -1,0 +1,412 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/time/rate"
+)
+
+func TestAniListClientBatchingAndVoteDistribution(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu          sync.Mutex
+		batchSizes  []int
+		requestHits atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestHits.Add(1)
+		var req struct {
+			Query     string `json:"query"`
+			Variables struct {
+				IDs []int `json:"ids"`
+			} `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		batchSizes = append(batchSizes, len(req.Variables.IDs))
+		mu.Unlock()
+
+		media := make([]map[string]any, 0, len(req.Variables.IDs))
+		for _, id := range req.Variables.IDs {
+			media = append(media, map[string]any{
+				"id":           id,
+				"averageScore": 84,
+				"stats": map[string]any{
+					"scoreDistribution": []map[string]any{
+						{"score": 80, "amount": 1200},
+						{"score": 90, "amount": 800},
+						{"score": 100, "amount": 500},
+					},
+				},
+				"coverImage": map[string]any{
+					"extraLarge": "https://img.example/xl.jpg",
+					"large":      "https://img.example/lg.jpg",
+				},
+			})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"Page": map[string]any{
+					"media": media,
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewAniListClient(
+		WithAniListEndpoint(srv.URL),
+		WithAniListHTTPClient(srv.Client()),
+		WithAniListBatchWindow(40*time.Millisecond),
+	)
+
+	// Coalesce three concurrent callers (with overlapping IDs) into one GraphQL POST.
+	var wg sync.WaitGroup
+	results := make([]map[int]*AniListMedia, 3)
+	errs := make([]error, 3)
+	inputs := [][]int{{101, 102}, {102, 103}, {104}}
+	for i, ids := range inputs {
+		wg.Add(1)
+		go func(idx int, reqIDs []int) {
+			defer wg.Done()
+			results[idx], errs[idx] = client.FetchMany(context.Background(), reqIDs)
+		}(i, ids)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("caller %d error = %v", i, err)
+		}
+	}
+	if requestHits.Load() != 1 {
+		t.Fatalf("GraphQL HTTP hits = %d, want 1 coalesced batch", requestHits.Load())
+	}
+	mu.Lock()
+	gotSizes := append([]int(nil), batchSizes...)
+	mu.Unlock()
+	if len(gotSizes) != 1 || gotSizes[0] != 4 {
+		t.Fatalf("batch sizes = %v, want [4] deduplicated IDs", gotSizes)
+	}
+
+	m := results[0][101]
+	if m == nil {
+		t.Fatal("missing media 101")
+	}
+	if got := m.VoteCount(); got != 2500 {
+		t.Fatalf("VoteCount() = %d, want 2500", got)
+	}
+	if got := m.Score(); got != 84 {
+		t.Fatalf("Score() = %v, want 84", got)
+	}
+	if got := m.BestCoverURL(); got != "https://img.example/xl.jpg" {
+		t.Fatalf("BestCoverURL() = %q, want extraLarge URL", got)
+	}
+
+	// Asking for 55 cold IDs splits into a 50-item immediate batch plus a 5-item remainder.
+	manyIDs := make([]int, 55)
+	for i := range manyIDs {
+		manyIDs[i] = 1000 + i
+	}
+	gotMany, err := client.FetchMany(context.Background(), manyIDs)
+	if err != nil {
+		t.Fatalf("FetchMany(55) error = %v", err)
+	}
+	if len(gotMany) != 55 {
+		t.Fatalf("len(gotMany) = %d, want 55", len(gotMany))
+	}
+	if requestHits.Load() != 3 {
+		t.Fatalf("total HTTP hits = %d, want 3 (1 coalesced + 50 + 5)", requestHits.Load())
+	}
+}
+
+func TestAniListClientAdaptiveRateLimitHeaders(t *testing.T) {
+	t.Parallel()
+
+	currentTime := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	var (
+		mu        sync.Mutex
+		limitHdr  = "90"
+		remHdr    = "89"
+		resetHdr  = ""
+		callCount atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount.Add(1)
+		mu.Lock()
+		w.Header().Set("X-RateLimit-Limit", limitHdr)
+		w.Header().Set("X-RateLimit-Remaining", remHdr)
+		if resetHdr != "" {
+			w.Header().Set("X-RateLimit-Reset", resetHdr)
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"Page":{"media":[{"id":1,"averageScore":80},{"id":2,"averageScore":82}]}}}`))
+	}))
+	defer srv.Close()
+
+	client := NewAniListClient(
+		WithAniListEndpoint(srv.URL),
+		WithAniListHTTPClient(srv.Client()),
+		WithAniListBatchWindow(5*time.Millisecond),
+		WithAniListClock(func() time.Time { return currentTime }),
+	)
+
+	if _, err := client.FetchMany(context.Background(), []int{1}); err != nil {
+		t.Fatalf("FetchMany(1) error = %v", err)
+	}
+
+	client.mu.Lock()
+	gotKnown := client.knownLimit
+	client.mu.Unlock()
+	if gotKnown != 88 {
+		t.Fatalf("knownLimit = %d, want 88 (90 - 2 safety margin)", gotKnown)
+	}
+	wantRate := rate.Every(time.Minute / 88)
+	if gotRate := client.limiter.Limit(); gotRate != wantRate {
+		t.Fatalf("limiter.Limit() = %v, want %v", gotRate, wantRate)
+	}
+
+	// Simulate X-RateLimit-Remaining: 0 with a reset timestamp 45s in the future.
+	mu.Lock()
+	limitHdr = "30"
+	remHdr = "0"
+	resetHdr = "1797163245" // 2026-12-13T12:00:45Z
+	mu.Unlock()
+	currentTime = time.Unix(1797163200, 0).UTC()
+
+	if _, err := client.FetchMany(context.Background(), []int{2}); err != nil {
+		t.Fatalf("FetchMany(2) error = %v", err)
+	}
+
+	// Next uncached request must fail immediately with ErrRateLimited without hitting server.
+	_, err := client.FetchMany(context.Background(), []int{3})
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("FetchMany(3) while paused error = %v, want ErrRateLimited", err)
+	}
+	if callCount.Load() != 2 {
+		t.Fatalf("server hits = %d, want 2 (paused call must not hit network)", callCount.Load())
+	}
+}
+
+func TestAniListClientHTTP429RetryAfterPauseAndResume(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu          sync.Mutex
+		currentTime = time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		return429   = true
+		hits        atomic.Int32
+	)
+	now := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return currentTime
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		mu.Lock()
+		throttled := return429
+		mu.Unlock()
+		if throttled {
+			w.Header().Set("Retry-After", "30")
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"Page":{"media":[{"id":10,"averageScore":88}]}}}`))
+	}))
+	defer srv.Close()
+
+	client := NewAniListClient(
+		WithAniListEndpoint(srv.URL),
+		WithAniListHTTPClient(srv.Client()),
+		WithAniListBatchWindow(5*time.Millisecond),
+		WithAniListClock(now),
+	)
+
+	// First request hits 429 and sets a 30s pause.
+	_, err := client.FetchMany(context.Background(), []int{10})
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("first FetchMany error = %v, want ErrRateLimited", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d, want 1", hits.Load())
+	}
+
+	// 15s later: still paused, must return ErrRateLimited with 0 new requests.
+	mu.Lock()
+	currentTime = currentTime.Add(15 * time.Second)
+	return429 = false
+	mu.Unlock()
+
+	_, err = client.FetchMany(context.Background(), []int{10})
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("paused FetchMany error = %v, want ErrRateLimited", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits during pause = %d, want 1", hits.Load())
+	}
+
+	// 20s later (total 35s > 30s Retry-After): pause lifted, request succeeds.
+	mu.Lock()
+	currentTime = currentTime.Add(20 * time.Second)
+	mu.Unlock()
+
+	res, err := client.FetchMany(context.Background(), []int{10})
+	if err != nil {
+		t.Fatalf("post-pause FetchMany error = %v", err)
+	}
+	if res[10] == nil || res[10].Score() != 88 {
+		t.Fatalf("res[10] = %+v, want score 88", res[10])
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("hits after resume = %d, want 2", hits.Load())
+	}
+}
+
+func TestAniListClientTTLCache(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu          sync.Mutex
+		currentTime = time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		hits        atomic.Int32
+	)
+	now := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return currentTime
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"Page":{"media":[{"id":42,"meanScore":79}]}}}`))
+	}))
+	defer srv.Close()
+
+	client := NewAniListClient(
+		WithAniListEndpoint(srv.URL),
+		WithAniListHTTPClient(srv.Client()),
+		WithAniListBatchWindow(5*time.Millisecond),
+		WithAniListClock(now),
+	)
+
+	res, err := client.FetchMany(context.Background(), []int{42, 999})
+	if err != nil {
+		t.Fatalf("initial FetchMany error = %v", err)
+	}
+	if res[42] == nil || res[42].Score() != 79 {
+		t.Fatalf("res[42] = %+v, want meanScore fallback 79", res[42])
+	}
+	if res[999] != nil {
+		t.Fatalf("res[999] = %+v, want nil for missing ID", res[999])
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("initial hits = %d, want 1", hits.Load())
+	}
+
+	// Within 30m TTL: both positive (42) and negative (999) cache hits make 0 requests.
+	mu.Lock()
+	currentTime = currentTime.Add(20 * time.Minute)
+	mu.Unlock()
+	res, err = client.FetchMany(context.Background(), []int{42, 999})
+	if err != nil || res[42] == nil {
+		t.Fatalf("cached FetchMany = (%+v, %v), want cached hit", res, err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("cached hits = %d, want 1", hits.Load())
+	}
+
+	// Past 30m TTL: cache expires and triggers a fresh fetch.
+	mu.Lock()
+	currentTime = currentTime.Add(15 * time.Minute)
+	mu.Unlock()
+	if _, err := client.FetchMany(context.Background(), []int{42}); err != nil {
+		t.Fatalf("post-TTL FetchMany error = %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("post-TTL hits = %d, want 2", hits.Load())
+	}
+}
+
+func TestAniListClientErrorResponses(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr error
+	}{
+		{
+			name:    "http 503 outage",
+			status:  http.StatusServiceUnavailable,
+			body:    `service unavailable`,
+			wantErr: ErrUnavailable,
+		},
+		{
+			name:    "http 400 unusable",
+			status:  http.StatusBadRequest,
+			body:    `bad query`,
+			wantErr: ErrUnusableAnswer,
+		},
+		{
+			name:    "malformed json",
+			status:  http.StatusOK,
+			body:    `<html>broken</html>`,
+			wantErr: ErrUnusableAnswer,
+		},
+		{
+			name:    "graphql 429 error",
+			status:  http.StatusOK,
+			body:    `{"data":{"Page":{"media":[]}},"errors":[{"message":"Too Many Requests","status":429}]}`,
+			wantErr: ErrRateLimited,
+		},
+		{
+			name:    "graphql 500 error",
+			status:  http.StatusOK,
+			body:    `{"data":{"Page":{"media":[]}},"errors":[{"message":"Server error","status":500}]}`,
+			wantErr: ErrUnavailable,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+
+			client := NewAniListClient(
+				WithAniListEndpoint(srv.URL),
+				WithAniListHTTPClient(srv.Client()),
+				WithAniListBatchWindow(5*time.Millisecond),
+			)
+			_, err := client.FetchMany(context.Background(), []int{1})
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("FetchMany error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}

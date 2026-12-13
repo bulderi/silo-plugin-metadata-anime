@@ -1,0 +1,496 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func newMockProviderHarness(t *testing.T, anilistByID map[int]map[string]any, malHandler http.HandlerFunc) (*Client, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+
+	mappingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(testFribbJSON))
+	}))
+	t.Cleanup(mappingSrv.Close)
+
+	var anilistHits atomic.Int32
+	anilistSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		anilistHits.Add(1)
+		var req struct {
+			Variables struct {
+				IDs []int `json:"ids"`
+			} `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		media := make([]map[string]any, 0, len(req.Variables.IDs))
+		for _, id := range req.Variables.IDs {
+			if m, ok := anilistByID[id]; ok {
+				media = append(media, m)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"Page": map[string]any{
+					"media": media,
+				},
+			},
+		})
+	}))
+	t.Cleanup(anilistSrv.Close)
+
+	var malHits atomic.Int32
+	malSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		malHits.Add(1)
+		if malHandler != nil {
+			malHandler(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(malSrv.Close)
+
+	mapper := NewIDMapper(
+		WithMappingURL(mappingSrv.URL),
+		WithMappingHTTPClient(mappingSrv.Client()),
+		WithMappingCachePath(""),
+		WithMappingMinEntries(1),
+	)
+	alClient := NewAniListClient(
+		WithAniListEndpoint(anilistSrv.URL),
+		WithAniListHTTPClient(anilistSrv.Client()),
+		WithAniListBatchWindow(5*time.Millisecond),
+	)
+	malClient := NewMALClient(
+		WithJikanBaseURL(malSrv.URL),
+		WithMALBaseURL(malSrv.URL),
+		WithMALHTTPClient(malSrv.Client()),
+	)
+	client := NewClient(
+		WithMapper(mapper),
+		WithAniListClient(alClient),
+		WithMALClient(malClient),
+	)
+	return client, &anilistHits, &malHits
+}
+
+func sampleMultiSeasonAniList() map[int]map[string]any {
+	return map[int]map[string]any{
+		2001: {
+			"id":              2001,
+			"idMal":           3001,
+			"format":          "TV",
+			"status":          "FINISHED",
+			"seasonYear":      2020,
+			"startDate":       map[string]any{"year": 2020, "month": 10, "day": 3},
+			"endDate":         map[string]any{"year": 2021, "month": 3, "day": 27},
+			"duration":        24,
+			"episodes":        24,
+			"countryOfOrigin": "JP",
+			"averageScore":    80,
+			"popularity":      500000,
+			"stats": map[string]any{
+				"scoreDistribution": []map[string]any{
+					{"score": 80, "amount": 1000},
+				},
+			},
+			"title": map[string]any{
+				"romaji":  "Kuro no Kishi",
+				"english": "Black Knight",
+				"native":  "黒の騎士",
+			},
+			"synonyms":    []string{"BK", "KuroKishi"},
+			"description": "A story about <i>knights</i>.<br><br>Season one synopsis. (Source: AniList)",
+			"genres":      []string{"Action", "Fantasy"},
+			"tags": []map[string]any{
+				{"name": "Shounen", "rank": 92, "isGeneralSpoiler": false, "isMediaSpoiler": false},
+				{"name": "Swordplay", "rank": 85, "isGeneralSpoiler": false, "isMediaSpoiler": false},
+				{"name": "Secret Betrayal", "rank": 95, "isGeneralSpoiler": false, "isMediaSpoiler": true},
+				{"name": "Low Relevance", "rank": 40, "isGeneralSpoiler": false, "isMediaSpoiler": false},
+			},
+			"studios": map[string]any{
+				"edges": []map[string]any{
+					{"isMain": true, "node": map[string]any{"name": "MAPPA", "isAnimationStudio": true}},
+					{"isMain": false, "node": map[string]any{"name": "Aniplex", "isAnimationStudio": false}},
+				},
+			},
+			"coverImage": map[string]any{
+				"extraLarge": "https://s4.anilist.co/file/s1-xl.jpg",
+				"large":      "https://s4.anilist.co/file/s1-lg.jpg",
+			},
+			"bannerImage": "https://s4.anilist.co/file/s1-banner.jpg",
+			"trailer":     map[string]any{"id": "ytS1Trailer", "site": "youtube"},
+			"characters": map[string]any{
+				"edges": []map[string]any{
+					{
+						"role": "MAIN",
+						"node": map[string]any{"name": map[string]any{"full": "Ren"}},
+						"voiceActors": []map[string]any{
+							{
+								"name":  map[string]any{"full": "Yuki Kaji"},
+								"image": map[string]any{"large": "https://s4.anilist.co/va1.jpg"},
+							},
+						},
+					},
+				},
+			},
+			"staff": map[string]any{
+				"edges": []map[string]any{
+					{
+						"role": "Director",
+						"node": map[string]any{"name": map[string]any{"full": "Taro Director"}, "image": map[string]any{"large": "https://s4.anilist.co/dir1.jpg"}},
+					},
+					{
+						"role": "Original Creator",
+						"node": map[string]any{"name": map[string]any{"full": "Hana Author"}},
+					},
+					{
+						"role": "Music",
+						"node": map[string]any{"name": map[string]any{"full": "Ken Composer"}},
+					},
+					{
+						"role": "Key Animation",
+						"node": map[string]any{"name": map[string]any{"full": "Ignored Staff"}},
+					},
+				},
+			},
+		},
+		2002: {
+			"id":              2002,
+			"idMal":           3002,
+			"format":          "TV",
+			"status":          "FINISHED",
+			"seasonYear":      2022,
+			"startDate":       map[string]any{"year": 2022, "month": 4, "day": 10},
+			"endDate":         map[string]any{"year": 2022, "month": 9, "day": 25},
+			"countryOfOrigin": "JP",
+			"averageScore":    90,
+			"popularity":      600000,
+			"stats": map[string]any{
+				"scoreDistribution": []map[string]any{
+					{"score": 90, "amount": 3000},
+				},
+			},
+			"title": map[string]any{
+				"romaji":  "Kuro no Kishi 2nd Season",
+				"english": "Black Knight Season 2",
+			},
+			"tags": []map[string]any{
+				{"name": "Time Manipulation", "rank": 88, "isGeneralSpoiler": false, "isMediaSpoiler": false},
+				{"name": "Swordplay", "rank": 91, "isGeneralSpoiler": false, "isMediaSpoiler": false},
+				{"name": "Secret Betrayal", "rank": 90, "isGeneralSpoiler": false, "isMediaSpoiler": false}, // spoiler in S1 must still hide it
+				{"name": "Plot Twist", "rank": 80, "isGeneralSpoiler": true, "isMediaSpoiler": false},
+			},
+			"studios": map[string]any{
+				"edges": []map[string]any{
+					{"isMain": true, "node": map[string]any{"name": "ufotable", "isAnimationStudio": true}},
+					{"isMain": false, "node": map[string]any{"name": "CloverWorks", "isAnimationStudio": true}},
+				},
+			},
+			"coverImage": map[string]any{
+				"extraLarge": "https://s4.anilist.co/file/s2-xl.jpg",
+			},
+			"bannerImage": "https://s4.anilist.co/file/s2-banner.jpg",
+			"trailer":     map[string]any{"id": "ytS2Trailer", "site": "youtube"},
+		},
+		2003: {
+			"id":              2003,
+			"idMal":           3003,
+			"format":          "ONA",
+			"status":          "RELEASING",
+			"seasonYear":      2024,
+			"startDate":       map[string]any{"year": 2024, "month": 1, "day": 7},
+			"countryOfOrigin": "JP",
+			"averageScore":    0, // unrated upcoming/airing season should not drag score down
+			"coverImage": map[string]any{
+				"large": "https://s4.anilist.co/file/s3-lg.jpg",
+			},
+		},
+		2100: {
+			"id":              2100,
+			"idMal":           3100,
+			"format":          "MOVIE",
+			"status":          "FINISHED",
+			"seasonYear":      1997,
+			"startDate":       map[string]any{"year": 1997, "month": 7, "day": 12},
+			"duration":        134,
+			"countryOfOrigin": "JP",
+			"averageScore":    86,
+			"stats": map[string]any{
+				"scoreDistribution": []map[string]any{
+					{"score": 86, "amount": 180000},
+				},
+			},
+			"title": map[string]any{
+				"romaji":  "Mononoke Hime",
+				"english": "Princess Mononoke",
+				"native":  "もののけ姫",
+			},
+			"description": "Forest spirits and ironworks.",
+			"genres":      []string{"Action", "Adventure", "Fantasy"},
+			"tags": []map[string]any{
+				{"name": "Environmental", "rank": 94},
+				{"name": "Historical", "rank": 82},
+			},
+			"studios": map[string]any{
+				"edges": []map[string]any{
+					{"isMain": true, "node": map[string]any{"name": "Studio Ghibli", "isAnimationStudio": true}},
+				},
+			},
+			"coverImage": map[string]any{
+				"extraLarge": "https://s4.anilist.co/file/movie-xl.jpg",
+			},
+			"bannerImage": "https://s4.anilist.co/file/movie-banner.jpg",
+		},
+	}
+}
+
+func TestClientMultiSeasonSeriesWeightedAndFirstSeason(t *testing.T) {
+	t.Parallel()
+	client, alHits, malHits := newMockProviderHarness(t, sampleMultiSeasonAniList(), nil)
+	ctx := context.Background()
+
+	// Default config: AniList weighted across seasons, hide spoilers, min rank 60, max tags 15.
+	got, err := client.GetMetadata(ctx, Request{
+		ContentType: "series",
+		ExternalIDs: map[string]string{"tvdb": "70001"},
+	})
+	if err != nil {
+		t.Fatalf("GetMetadata(series) error = %v", err)
+	}
+	if got == nil {
+		t.Fatal("GetMetadata(series) returned nil")
+	}
+	if alHits.Load() != 1 || malHits.Load() != 0 {
+		t.Fatalf("hits anilist=%d mal=%d, want 1 and 0", alHits.Load(), malHits.Load())
+	}
+
+	// Weighted score: (80*1000 + 90*3000) / 4000 = 87.5, total votes = 4000.
+	wantRating := RatingSource{Score: 87.5, Votes: 4000}
+	if got.RatingSources[RatingSourceAniList] != wantRating {
+		t.Fatalf("AniList weighted rating = %+v, want %+v", got.RatingSources[RatingSourceAniList], wantRating)
+	}
+	if _, hasMAL := got.RatingSources[RatingSourceMyAnimeList]; hasMAL {
+		t.Fatal("unexpected MAL rating when MAL sources are disabled")
+	}
+
+	// Studios unioned across seasons (main animation studios first, then supporting, no producer).
+	if want := []string{"MAPPA", "ufotable", "CloverWorks"}; !reflect.DeepEqual(got.Studios, want) {
+		t.Fatalf("Studios = %v, want %v", got.Studios, want)
+	}
+
+	// Tags filtered by min_rank >= 60, spoilers hidden across seasons, sorted descending by best rank.
+	if want := []string{"Shounen", "Swordplay", "Time Manipulation"}; !reflect.DeepEqual(got.Keywords, want) {
+		t.Fatalf("Keywords = %v, want %v", got.Keywords, want)
+	}
+
+	// Cleaned description and dates/status.
+	if got.Overview != "A story about knights.\n\nSeason one synopsis." {
+		t.Fatalf("Overview = %q", got.Overview)
+	}
+	if got.FirstAirDate != "2020-10-03" || got.ShowStatus != "Continuing" || got.LastAirDate != "" {
+		t.Fatalf("series dates/status: first=%q last=%q status=%q", got.FirstAirDate, got.LastAirDate, got.ShowStatus)
+	}
+	if got.ReleaseDate != "" || got.Runtime != 0 {
+		t.Fatalf("series should not set ReleaseDate (%q) or Runtime (%d)", got.ReleaseDate, got.Runtime)
+	}
+	if got.OriginalTitle != "黒の騎士" || got.OriginalLanguage != "ja" || !reflect.DeepEqual(got.Countries, []string{"JP"}) {
+		t.Fatalf("origin fields: orig=%q lang=%q countries=%v", got.OriginalTitle, got.OriginalLanguage, got.Countries)
+	}
+	if got.PosterURL != "https://s4.anilist.co/file/s1-xl.jpg" || got.BackdropURL != "" {
+		t.Fatalf("artwork: poster=%q backdrop=%q", got.PosterURL, got.BackdropURL)
+	}
+	if len(got.People) != 4 {
+		t.Fatalf("People len = %d (%+v), want 4 (1 VA + director + creator + composer)", len(got.People), got.People)
+	}
+	if len(got.Videos) != 2 {
+		t.Fatalf("Videos len = %d (%+v), want 2 trailers", len(got.Videos), got.Videos)
+	}
+
+	// Switch to first_season rating mode, allow spoilers, and limit max_tags to 2.
+	cfg := DefaultConfig()
+	cfg.MultiSeasonRating = MultiSeasonFirstSeason
+	cfg.HideSpoilerTags = false
+	cfg.MaxTags = 2
+	client.SetConfig(cfg)
+
+	gotFirst, err := client.GetMetadata(ctx, Request{
+		ContentType: "series",
+		ExternalIDs: map[string]string{"tvdb": "70001"},
+	})
+	if err != nil {
+		t.Fatalf("GetMetadata(first_season) error = %v", err)
+	}
+	if want := (RatingSource{Score: 80, Votes: 1000}); gotFirst.RatingSources[RatingSourceAniList] != want {
+		t.Fatalf("first_season rating = %+v, want %+v", gotFirst.RatingSources[RatingSourceAniList], want)
+	}
+	if want := []string{"Secret Betrayal", "Shounen"}; !reflect.DeepEqual(gotFirst.Keywords, want) {
+		t.Fatalf("unhidden top-2 Keywords = %v, want %v", gotFirst.Keywords, want)
+	}
+}
+
+func TestClientAnimeMovieWithAniListAndMAL(t *testing.T) {
+	t.Parallel()
+
+	malHandler := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"data": {
+				"mal_id": 3100,
+				"title": "Mononoke Hime",
+				"score": 8.67,
+				"scored_by": 910000,
+				"year": 1997
+			}
+		}`))
+	}
+	client, alHits, malHits := newMockProviderHarness(t, sampleMultiSeasonAniList(), malHandler)
+	cfg := DefaultConfig()
+	cfg.EnableJikan = true
+	client.SetConfig(cfg)
+
+	got, err := client.GetMetadata(context.Background(), Request{
+		ContentType: "movie",
+		ExternalIDs: map[string]string{"tmdb": "90100"},
+	})
+	if err != nil {
+		t.Fatalf("GetMetadata(movie) error = %v", err)
+	}
+	if got == nil {
+		t.Fatal("GetMetadata(movie) returned nil")
+	}
+	if alHits.Load() != 1 || malHits.Load() != 1 {
+		t.Fatalf("hits anilist=%d mal=%d, want 1 and 1", alHits.Load(), malHits.Load())
+	}
+	if got.ReleaseDate != "1997-07-12" || got.Runtime != 134 || got.Year != 1997 {
+		t.Fatalf("movie release=%q runtime=%d year=%d", got.ReleaseDate, got.Runtime, got.Year)
+	}
+	if got.FirstAirDate != "" || got.ShowStatus != "" {
+		t.Fatalf("movie should not set series fields: first=%q status=%q", got.FirstAirDate, got.ShowStatus)
+	}
+	if want := (RatingSource{Score: 86, Votes: 180000}); got.RatingSources[RatingSourceAniList] != want {
+		t.Fatalf("AniList movie rating = %+v, want %+v", got.RatingSources[RatingSourceAniList], want)
+	}
+	if want := (RatingSource{Score: 86.7, Votes: 910000}); got.RatingSources[RatingSourceMyAnimeList] != want {
+		t.Fatalf("MAL movie rating = %+v, want %+v", got.RatingSources[RatingSourceMyAnimeList], want)
+	}
+	if want := []string{"Studio Ghibli"}; !reflect.DeepEqual(got.Studios, want) {
+		t.Fatalf("Studios = %v, want %v", got.Studios, want)
+	}
+}
+
+func TestClientNonAnimeSkipsWithZeroUpstreamCalls(t *testing.T) {
+	t.Parallel()
+	client, alHits, malHits := newMockProviderHarness(t, sampleMultiSeasonAniList(), nil)
+	cfg := DefaultConfig()
+	cfg.EnableJikan = true
+	client.SetConfig(cfg)
+
+	got, err := client.GetMetadata(context.Background(), Request{
+		ContentType: "movie",
+		ExternalIDs: map[string]string{"tmdb": "578", "imdb": "tt0073195"},
+	})
+	if err != nil {
+		t.Fatalf("GetMetadata(non-anime) error = %v", err)
+	}
+	if got != nil {
+		t.Fatalf("GetMetadata(non-anime) = %+v, want nil", got)
+	}
+
+	imgs, err := client.GetImages(context.Background(), ImageRequest{
+		ContentType: "series",
+		ExternalIDs: map[string]string{"tvdb": "81189"},
+	})
+	if err != nil {
+		t.Fatalf("GetImages(non-anime) error = %v", err)
+	}
+	if len(imgs) != 0 {
+		t.Fatalf("GetImages(non-anime) = %+v, want empty", imgs)
+	}
+	if alHits.Load() != 0 || malHits.Load() != 0 {
+		t.Fatalf("non-anime made upstream calls: anilist=%d mal=%d, want 0 and 0", alHits.Load(), malHits.Load())
+	}
+}
+
+func TestClientGetImagesPerSeasonAndSeries(t *testing.T) {
+	t.Parallel()
+	client, _, _ := newMockProviderHarness(t, sampleMultiSeasonAniList(), nil)
+	ctx := context.Background()
+
+	// Series-level GetImages returns primary poster+banner plus season 2 & 3 posters tagged with SeasonNumber.
+	allImgs, err := client.GetImages(ctx, ImageRequest{
+		ContentType: "series",
+		ExternalIDs: map[string]string{"tvdb": "70001"},
+	})
+	if err != nil {
+		t.Fatalf("GetImages(series) error = %v", err)
+	}
+	if len(allImgs) != 4 {
+		t.Fatalf("len(allImgs) = %d (%+v), want 4 (s1 poster, s1 banner, s2 poster, s3 poster)", len(allImgs), allImgs)
+	}
+	if allImgs[0].Kind != "poster" || allImgs[0].URL != "https://s4.anilist.co/file/s1-xl.jpg" || allImgs[0].SeasonNumber != nil {
+		t.Fatalf("allImgs[0] = %+v", allImgs[0])
+	}
+	if allImgs[1].Kind != "banner" || allImgs[1].URL != "https://s4.anilist.co/file/s1-banner.jpg" || allImgs[1].SeasonNumber != nil {
+		t.Fatalf("allImgs[1] = %+v", allImgs[1])
+	}
+	if allImgs[2].SeasonNumber == nil || *allImgs[2].SeasonNumber != 2 || allImgs[2].URL != "https://s4.anilist.co/file/s2-xl.jpg" {
+		t.Fatalf("allImgs[2] = %+v, want season 2 poster", allImgs[2])
+	}
+	if allImgs[3].SeasonNumber == nil || *allImgs[3].SeasonNumber != 3 || allImgs[3].URL != "https://s4.anilist.co/file/s3-lg.jpg" {
+		t.Fatalf("allImgs[3] = %+v, want season 3 poster", allImgs[3])
+	}
+
+	// Specific season 2 request returns season 2 poster and banner tagged with SeasonNumber=2.
+	s2 := 2
+	s2Imgs, err := client.GetImages(ctx, ImageRequest{
+		ContentType:  "series",
+		ExternalIDs:  map[string]string{"tvdb": "70001"},
+		SeasonNumber: &s2,
+	})
+	if err != nil {
+		t.Fatalf("GetImages(series s2) error = %v", err)
+	}
+	if len(s2Imgs) != 2 || s2Imgs[0].Kind != "poster" || s2Imgs[0].URL != "https://s4.anilist.co/file/s2-xl.jpg" || *s2Imgs[0].SeasonNumber != 2 {
+		t.Fatalf("s2Imgs = %+v, want season 2 poster and banner", s2Imgs)
+	}
+	if s2Imgs[1].Kind != "banner" || s2Imgs[1].URL != "https://s4.anilist.co/file/s2-banner.jpg" || *s2Imgs[1].SeasonNumber != 2 {
+		t.Fatalf("s2Imgs[1] = %+v, want season 2 banner", s2Imgs[1])
+	}
+
+	// Unmapped season number falls back to primary poster.
+	s9 := 9
+	s9Imgs, err := client.GetImages(ctx, ImageRequest{
+		ContentType:  "series",
+		ExternalIDs:  map[string]string{"tvdb": "70001"},
+		SeasonNumber: &s9,
+	})
+	if err != nil {
+		t.Fatalf("GetImages(series s9) error = %v", err)
+	}
+	if len(s9Imgs) != 1 || s9Imgs[0].URL != "https://s4.anilist.co/file/s1-xl.jpg" || s9Imgs[0].SeasonNumber != nil {
+		t.Fatalf("s9Imgs = %+v, want primary fallback poster", s9Imgs)
+	}
+
+	// Disabling IncludeArtwork suppresses GetImages completely.
+	cfg := DefaultConfig()
+	cfg.IncludeArtwork = false
+	client.SetConfig(cfg)
+	disabledImgs, err := client.GetImages(ctx, ImageRequest{
+		ContentType: "series",
+		ExternalIDs: map[string]string{"tvdb": "70001"},
+	})
+	if err != nil || len(disabledImgs) != 0 {
+		t.Fatalf("GetImages(disabled) = (%+v, %v), want empty", disabledImgs, err)
+	}
+}

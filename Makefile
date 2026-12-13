@@ -1,0 +1,26 @@
+.PHONY: build build-all test lint clean
+
+BINARY=plugin
+PLATFORMS ?= $(shell jq -r '.supported_platforms[] | "\(.os)/\(.arch)"' manifest.json)
+VERSION ?= $(shell jq -r '.version' manifest.json)
+LDFLAGS=-s -w -X main.version=$(VERSION)
+
+build:
+	go build -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY) .
+
+test:
+	go test -race ./...
+
+lint:
+	golangci-lint run ./...
+
+clean:
+	rm -rf $(BINARY) dist
+
+build-all:
+	@test -n "$(PLATFORMS)" || { echo "PLATFORMS is empty (is jq installed?)" >&2; exit 1; }
+	@mkdir -p dist
+	@set -e; for platform in $(PLATFORMS); do \
+		GOOS=$${platform%%/*} GOARCH=$${platform##*/} CGO_ENABLED=0 \
+		go build -trimpath -ldflags="$(LDFLAGS)" -o dist/$(BINARY)-$${platform%%/*}-$${platform##*/} .; \
+	done
