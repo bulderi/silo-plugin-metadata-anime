@@ -120,7 +120,7 @@ func (m *IDMapper) etagPath() string {
 
 func (m *IDMapper) loadDiskCache() (*mappingIndex, string, time.Time, bool) {
 	info, err := os.Stat(m.cachePath)
-	if err != nil || info.Size() == 0 || info.Size() > mappingMaxBytes {
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > mappingMaxBytes {
 		return nil, "", time.Time{}, false
 	}
 	data, err := os.ReadFile(m.cachePath)
@@ -256,10 +256,10 @@ func parseFribbMapping(data []byte, minEntries int) (*mappingIndex, error) {
 	}
 
 	idx := &mappingIndex{
-		byTVDB:      make(map[string][]MappedEntry, 4500),
-		byTMDBTV:    make(map[string][]MappedEntry, 4500),
-		byTMDBMovie: make(map[string][]MappedEntry, 1600),
-		byIMDb:      make(map[string][]MappedEntry, 6500),
+		byTVDB:      make(map[string][]MappedEntry, min(len(records), 4500)),
+		byTMDBTV:    make(map[string][]MappedEntry, min(len(records), 4500)),
+		byTMDBMovie: make(map[string][]MappedEntry, min(len(records), 1600)),
+		byIMDb:      make(map[string][]MappedEntry, min(len(records), 6500)),
 		entryCount:  len(records),
 	}
 
@@ -345,7 +345,16 @@ func parseTMDBField(raw json.RawMessage, entryType animeMediaType) (tvIDs []stri
 	return tvIDs, movieIDs
 }
 
+const maxFlexibleIDDepth = 4
+
 func parseFlexibleIDs(raw json.RawMessage) []string {
+	return parseFlexibleIDsDepth(raw, 0)
+}
+
+func parseFlexibleIDsDepth(raw json.RawMessage, depth int) []string {
+	if depth > maxFlexibleIDDepth {
+		return nil
+	}
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
 		return nil
@@ -358,7 +367,7 @@ func parseFlexibleIDs(raw json.RawMessage) []string {
 		}
 		out := make([]string, 0, len(list))
 		for _, elem := range list {
-			out = append(out, parseFlexibleIDs(elem)...)
+			out = append(out, parseFlexibleIDsDepth(elem, depth+1)...)
 		}
 		return out
 	case '"':

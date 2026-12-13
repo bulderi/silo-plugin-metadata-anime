@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+const maxRetryAfter = 1 * time.Hour
 
 // newConfinedHTTPClient creates an HTTP client that rejects cross-origin and
 // scheme-downgrading redirects so credentials such as X-MAL-CLIENT-ID and
@@ -24,6 +27,12 @@ func newConfinedHTTPClient(timeout time.Duration) *http.Client {
 func confinedCheckRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 5 {
 		return errors.New("stopped after 5 redirects")
+	}
+	if req == nil || req.URL == nil {
+		return errors.New("redirect missing target URL")
+	}
+	if req.URL.User != nil {
+		return errors.New("blocked redirect with userinfo")
 	}
 	if len(via) == 0 || via[0] == nil || via[0].URL == nil {
 		return nil
@@ -41,14 +50,38 @@ func parseRetryAfter(raw string, now time.Time, fallback time.Duration) time.Dur
 		return fallback
 	}
 	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		maxSecs := int(maxRetryAfter / time.Second)
+		if secs >= maxSecs {
+			return maxRetryAfter
+		}
 		return time.Duration(secs) * time.Second
 	}
 	if at, err := http.ParseTime(raw); err == nil {
 		if d := at.Sub(now); d > 0 {
-			return d
+			return min(d, maxRetryAfter)
 		}
 	}
 	return fallback
+}
+
+func isValidHeaderSecret(v string) bool {
+	for i := range len(v) {
+		if v[i] < 0x20 || v[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func redactSecret(msg, secret string) string {
+	if secret == "" {
+		return msg
+	}
+	out := strings.ReplaceAll(msg, secret, "[REDACTED]")
+	if escaped := url.QueryEscape(secret); escaped != secret {
+		out = strings.ReplaceAll(out, escaped, "[REDACTED]")
+	}
+	return out
 }
 
 // pauseGate tracks a monotonic rate-limit pause window and logs each pause

@@ -135,13 +135,17 @@ func (m *AniListMedia) Score() float64 {
 	if m == nil {
 		return 0
 	}
-	if m.AverageScore > 0 {
-		return float64(m.AverageScore)
+	score := m.AverageScore
+	if score <= 0 {
+		score = m.MeanScore
 	}
-	if m.MeanScore > 0 {
-		return float64(m.MeanScore)
+	if score <= 0 {
+		return 0
 	}
-	return 0
+	if score > 100 {
+		score = 100
+	}
+	return float64(score)
 }
 
 // BestCoverURL returns the highest-resolution AniList cover URL available.
@@ -164,7 +168,7 @@ type AniListDate struct {
 
 // FormatISO returns YYYY-MM-DD when all three parts are present, else "".
 func (d AniListDate) FormatISO() string {
-	if d.Year <= 0 || d.Month <= 0 || d.Day <= 0 {
+	if d.Year < 1 || d.Year > 9999 || d.Month < 1 || d.Month > 12 || d.Day < 1 || d.Day > 31 {
 		return ""
 	}
 	return fmt.Sprintf("%04d-%02d-%02d", d.Year, d.Month, d.Day)
@@ -580,22 +584,12 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 		return nil, fmt.Errorf("%w: AniList response too large", ErrUnusableAnswer)
 	}
 
-	var decoded struct {
-		Data struct {
-			Page struct {
-				Media []*AniListMedia `json:"media"`
-			} `json:"Page"`
-		} `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-			Status  int    `json:"status"`
-		} `json:"errors"`
+	out, gqlErrs, err := decodeAniListBatchResponse(body)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(body, &decoded); err != nil {
-		return nil, fmt.Errorf("%w: decode AniList JSON: %w", ErrUnusableAnswer, err)
-	}
-	if len(decoded.Errors) > 0 {
-		for _, e := range decoded.Errors {
+	if len(gqlErrs) > 0 {
+		for _, e := range gqlErrs {
 			if e.Status == http.StatusTooManyRequests {
 				wait := parseRetryAfter(resp.Header.Get("Retry-After"), c.now(), anilistDefaultPause)
 				c.gate.pauseUntil(c.now().Add(wait), "GraphQL 429")
@@ -605,7 +599,30 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 				return nil, fmt.Errorf("%w: AniList GraphQL %d: %s", ErrUnavailable, e.Status, e.Message)
 			}
 		}
-		return nil, fmt.Errorf("%w: AniList GraphQL: %s", ErrUnusableAnswer, decoded.Errors[0].Message)
+		return nil, fmt.Errorf("%w: AniList GraphQL: %s", ErrUnusableAnswer, gqlErrs[0].Message)
+	}
+	return out, nil
+}
+
+type anilistGraphQLError struct {
+	Message string `json:"message"`
+	Status  int    `json:"status"`
+}
+
+func decodeAniListBatchResponse(body []byte) (map[int]*AniListMedia, []anilistGraphQLError, error) {
+	var decoded struct {
+		Data struct {
+			Page struct {
+				Media []*AniListMedia `json:"media"`
+			} `json:"Page"`
+		} `json:"data"`
+		Errors []anilistGraphQLError `json:"errors"`
+	}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return nil, nil, fmt.Errorf("%w: decode AniList JSON: %w", ErrUnusableAnswer, err)
+	}
+	if len(decoded.Errors) > 0 {
+		return nil, decoded.Errors, nil
 	}
 
 	out := make(map[int]*AniListMedia, len(decoded.Data.Page.Media))
@@ -614,7 +631,7 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 			out[m.ID] = m
 		}
 	}
-	return out, nil
+	return out, nil, nil
 }
 
 func (c *AniListClient) observeRateLimitCap(h http.Header) {
@@ -647,7 +664,7 @@ func (c *AniListClient) observeRateHeaders(h http.Header) {
 					if wait <= anilistMaxInlineWait {
 						c.setCooldownUntil(resetAt)
 					} else {
-						c.gate.pauseUntil(resetAt, "X-RateLimit-Remaining: 0")
+						c.gate.pauseUntil(now.Add(min(wait, maxRetryAfter)), "X-RateLimit-Remaining: 0")
 					}
 					return
 				}

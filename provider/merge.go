@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html"
 	"math"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -77,9 +78,11 @@ func buildResult(kind contentKind, alMedia []*AniListMedia, malMedia *MALMedia, 
 			if score > 100 {
 				score = 100
 			}
-			res.RatingSources[RatingSourceMyAnimeList] = RatingSource{
-				Score: score,
-				Votes: malMedia.ScoredBy,
+			if score > 0 {
+				res.RatingSources[RatingSourceMyAnimeList] = RatingSource{
+					Score: score,
+					Votes: malMedia.ScoredBy,
+				}
 			}
 		}
 		if res.OriginalTitle == "" {
@@ -230,6 +233,9 @@ func collectAniListStudios(entries []*AniListMedia) []string {
 }
 
 func collectAniListTags(entries []*AniListMedia, minRank int, hideSpoilers bool, maxTags int) []string {
+	if maxTags <= 0 {
+		return nil
+	}
 	type rankedTag struct {
 		name string
 		rank int
@@ -530,10 +536,19 @@ func cleanStringList(items []string) []string {
 
 func httpsURL(raw string) string {
 	u := strings.TrimSpace(raw)
-	if strings.HasPrefix(u, "https://") {
-		return u
+	if !strings.HasPrefix(u, "https://") {
+		return ""
 	}
-	return ""
+	for i := range len(u) {
+		if u[i] < 0x20 || u[i] == 0x7f {
+			return ""
+		}
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.Hostname() == "" || parsed.User != nil {
+		return ""
+	}
+	return u
 }
 
 func firstNonEmpty(values ...string) string {

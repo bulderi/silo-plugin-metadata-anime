@@ -196,9 +196,13 @@ func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter
 		return nil, false, err
 	}
 
+	if clientID != "" && !isValidHeaderSecret(clientID) {
+		return nil, false, fmt.Errorf("%w: %s invalid client ID", ErrKeyRejected, label)
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, false, err
+		return nil, false, fmt.Errorf("%w: %s", ErrUnavailable, redactSecret(err.Error(), clientID))
 	}
 	if clientID != "" {
 		req.Header.Set("X-MAL-CLIENT-ID", clientID)
@@ -211,7 +215,7 @@ func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, false, ctxErr
 		}
-		return nil, false, fmt.Errorf("%w: %s", ErrUnavailable, err.Error())
+		return nil, false, fmt.Errorf("%w: %s", ErrUnavailable, redactSecret(err.Error(), clientID))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -235,7 +239,7 @@ func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, false, ctxErr
 		}
-		return nil, false, fmt.Errorf("%w: read %s body: %s", ErrUnavailable, label, err.Error())
+		return nil, false, fmt.Errorf("%w: read %s body: %s", ErrUnavailable, label, redactSecret(err.Error(), clientID))
 	}
 	if len(body) > malMaxBodyBytes {
 		return nil, false, fmt.Errorf("%w: %s response too large", ErrUnusableAnswer, label)
@@ -251,6 +255,14 @@ func (c *MALClient) fetchOfficial(ctx context.Context, malID int, clientID strin
 		return nil, err
 	}
 
+	out, err := decodeMALOfficialResponse(body)
+	if err != nil {
+		return nil, fmt.Errorf("%w: decode MAL JSON: %s", ErrUnusableAnswer, redactSecret(err.Error(), clientID))
+	}
+	return out, nil
+}
+
+func decodeMALOfficialResponse(body []byte) (*MALMedia, error) {
 	var raw struct {
 		ID          int    `json:"id"`
 		Title       string `json:"title"`
@@ -274,7 +286,7 @@ func (c *MALClient) fetchOfficial(ctx context.Context, malID int, clientID strin
 		Studios         []malNamedItem `json:"studios"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("%w: decode MAL JSON: %w", ErrUnusableAnswer, err)
+		return nil, err
 	}
 
 	out := &MALMedia{
@@ -286,7 +298,7 @@ func (c *MALClient) fetchOfficial(ctx context.Context, malID int, clientID strin
 		StartDate:       normalizeDatePrefix(raw.StartDate),
 		EndDate:         normalizeDatePrefix(raw.EndDate),
 		Year:            yearFromDate(raw.StartDate),
-		DurationMinutes: raw.AvgEpDuration / 60,
+		DurationMinutes: max(raw.AvgEpDuration/60, 0),
 		Status:          raw.Status,
 		Genres:          extractNamedItems(raw.Genres),
 		Studios:         extractNamedItems(raw.Studios),
@@ -309,6 +321,14 @@ func (c *MALClient) fetchJikan(ctx context.Context, malID int) (*MALMedia, error
 		return nil, err
 	}
 
+	out, err := decodeJikanResponse(body)
+	if err != nil {
+		return nil, fmt.Errorf("%w: decode Jikan JSON: %w", ErrUnusableAnswer, err)
+	}
+	return out, nil
+}
+
+func decodeJikanResponse(body []byte) (*MALMedia, error) {
 	var envelope struct {
 		Data struct {
 			MalID         int      `json:"mal_id"`
@@ -339,10 +359,10 @@ func (c *MALClient) fetchJikan(ctx context.Context, malID int) (*MALMedia, error
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return nil, fmt.Errorf("%w: decode Jikan JSON: %w", ErrUnusableAnswer, err)
+		return nil, err
 	}
 	d := envelope.Data
-	if d.MalID == 0 {
+	if d.MalID <= 0 {
 		return nil, nil
 	}
 
@@ -382,10 +402,17 @@ func extractNamedItems(items []malNamedItem) []string {
 
 func normalizeDatePrefix(raw string) string {
 	raw = strings.TrimSpace(raw)
-	if len(raw) >= 10 && raw[4] == '-' && raw[7] == '-' {
-		return raw[:10]
+	if len(raw) < 10 || raw[4] != '-' || raw[7] != '-' {
+		return ""
 	}
-	return ""
+	prefix := raw[:10]
+	if yearFromDate(prefix) <= 0 {
+		return ""
+	}
+	if _, err := time.Parse("2006-01-02", prefix); err != nil {
+		return ""
+	}
+	return prefix
 }
 
 func yearFromDate(raw string) int {
