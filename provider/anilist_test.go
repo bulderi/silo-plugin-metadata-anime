@@ -547,3 +547,116 @@ func TestAniListClientPartialCachePropagatesUnusableAnswerAndBlocksCrossOriginRe
 		t.Fatalf("cross-origin redirect target received %d request(s), want 0", evilHits.Load())
 	}
 }
+
+func TestAniListClientGraphQL429RetryAfterAndPartialErrors(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu          sync.Mutex
+		currentTime = time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		mode        = "gql429"
+		hits        atomic.Int32
+	)
+	now := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return currentTime
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		mu.Lock()
+		m := mode
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch m {
+		case "gql429":
+			// GraphQL 429 with Retry-After and partial media must honor Retry-After and not negative-cache ID 2.
+			w.Header().Set("Retry-After", "25")
+			_, _ = w.Write([]byte(`{"data":{"Page":{"media":[{"id":1,"averageScore":80}]}},"errors":[{"message":"Too Many Requests","status":429}]}`))
+		case "gql500":
+			_, _ = w.Write([]byte(`{"data":{"Page":{"media":[{"id":1,"averageScore":80}]}},"errors":[{"message":"Internal","status":500}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"data":{"Page":{"media":[{"id":1,"averageScore":80},{"id":2,"averageScore":85}]}}}`))
+		}
+	}))
+	defer srv.Close()
+
+	client := NewAniListClient(
+		WithAniListEndpoint(srv.URL),
+		WithAniListHTTPClient(srv.Client()),
+		WithAniListBatchWindow(5*time.Millisecond),
+		WithAniListClock(now),
+	)
+
+	if _, err := client.FetchMany(context.Background(), []int{1, 2}); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("GraphQL 429 with partial media error = %v, want ErrRateLimited", err)
+	}
+	// Still paused at +20s (< 25s Retry-After).
+	mu.Lock()
+	currentTime = currentTime.Add(20 * time.Second)
+	mode = "gql500"
+	mu.Unlock()
+	if _, err := client.FetchMany(context.Background(), []int{2}); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("FetchMany at +20s error = %v, want ErrRateLimited", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits during 25s Retry-After pause = %d, want 1", hits.Load())
+	}
+
+	// Resumes at +26s (> 25s Retry-After, before default 60s), sees GraphQL 500 with partial media.
+	mu.Lock()
+	currentTime = currentTime.Add(6 * time.Second)
+	mu.Unlock()
+	if _, err := client.FetchMany(context.Background(), []int{1, 2}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("GraphQL 500 with partial media error = %v, want ErrUnavailable", err)
+	}
+
+	// Next healthy fetch must return ID 2 (proving earlier partial errors did not cache nil for ID 2).
+	mu.Lock()
+	mode = "ok"
+	mu.Unlock()
+	got, err := client.FetchMany(context.Background(), []int{1, 2})
+	if err != nil || got[2] == nil || got[2].Score() != 85 {
+		t.Fatalf("recovery FetchMany = (%+v, %v), want ID 2 score 85", got, err)
+	}
+}
+
+func TestAniListClientInternalBatchTimeoutMapsToUnavailable(t *testing.T) {
+	t.Parallel()
+
+	var slow atomic.Bool
+	unblock := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slow.Load() {
+			select {
+			case <-unblock:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"Page":{"media":[{"id":1,"averageScore":80}]}}}`))
+	}))
+	defer func() {
+		close(unblock)
+		srv.Close()
+	}()
+
+	client := NewAniListClient(
+		WithAniListEndpoint(srv.URL),
+		WithAniListHTTPClient(srv.Client()),
+		WithAniListBatchWindow(5*time.Millisecond),
+	)
+	if _, err := client.FetchMany(context.Background(), []int{1}); err != nil {
+		t.Fatalf("warm cache FetchMany error = %v", err)
+	}
+
+	// Trigger internal batchBudget expiry while caller's context.Background() stays live.
+	client.batchBudget = 30 * time.Millisecond
+	slow.Store(true)
+	_, err := client.FetchMany(context.Background(), []int{1, 2})
+	if !errors.Is(err, ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("internal batch timeout error = %v, want ErrUnavailable (not context.DeadlineExceeded)", err)
+	}
+}

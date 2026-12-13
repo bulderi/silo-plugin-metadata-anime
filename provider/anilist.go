@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -251,6 +250,7 @@ type AniListClient struct {
 	httpClient  *http.Client
 	userAgent   string
 	batchWindow time.Duration
+	batchBudget time.Duration
 	now         func() time.Time
 	sleep       func(context.Context, time.Duration) error
 
@@ -342,6 +342,7 @@ func NewAniListClient(opts ...AniListOption) *AniListClient {
 		httpClient:  newConfinedHTTPClient(25 * time.Second),
 		userAgent:   "silo-plugin-metadata-anime",
 		batchWindow: anilistBatchWindow,
+		batchBudget: anilistBatchBudget,
 		now:         time.Now,
 		sleep:       sleepContext,
 		limiter:     rate.NewLimiter(rate.Every(time.Minute/anilistDefaultPerMin), anilistDefaultBurst),
@@ -360,6 +361,9 @@ func NewAniListClient(opts ...AniListOption) *AniListClient {
 func (c *AniListClient) FetchMany(ctx context.Context, ids []int) (map[int]*AniListMedia, error) {
 	if len(ids) == 0 {
 		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	out := make(map[int]*AniListMedia, len(ids))
 	var missing []int
@@ -414,12 +418,7 @@ func (c *AniListClient) FetchMany(ctx context.Context, ids []int) (map[int]*AniL
 		}
 	}
 	if firstErr != nil {
-		if len(out) == 0 ||
-			errors.Is(firstErr, ErrRateLimited) ||
-			errors.Is(firstErr, ErrUnavailable) ||
-			errors.Is(firstErr, ErrUnusableAnswer) {
-			return nil, firstErr
-		}
+		return nil, firstErr
 	}
 	return out, nil
 }
@@ -444,7 +443,7 @@ func (c *AniListClient) enqueue(id int) <-chan anilistAnswer {
 	if len(q.ids) >= anilistMaxBatchSize {
 		q.timer.Stop()
 		c.queue = nil
-		go c.runBatch(q.ids, q.waiters)
+		go c.runBatch(q)
 	}
 	return ch
 }
@@ -458,16 +457,16 @@ func (c *AniListClient) flush(q *anilistBatch) {
 	c.queue = nil
 	c.mu.Unlock()
 
-	c.runBatch(q.ids, q.waiters)
+	c.runBatch(q)
 }
 
-func (c *AniListClient) runBatch(ids []int, waiters map[int][]chan anilistAnswer) {
-	ctx, cancel := context.WithTimeout(context.Background(), anilistBatchBudget)
+func (c *AniListClient) runBatch(b *anilistBatch) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.batchBudget)
 	defer cancel()
 
-	found, err := c.fetchBatch(ctx, ids)
+	found, err := c.fetchBatch(ctx, b.ids)
 	if err != nil {
-		for _, chs := range waiters {
+		for _, chs := range b.waiters {
 			for _, ch := range chs {
 				ch <- anilistAnswer{err: err}
 			}
@@ -475,13 +474,13 @@ func (c *AniListClient) runBatch(ids []int, waiters map[int][]chan anilistAnswer
 		return
 	}
 
-	toCache := make(map[int]*AniListMedia, len(ids))
-	for _, id := range ids {
+	toCache := make(map[int]*AniListMedia, len(b.ids))
+	for _, id := range b.ids {
 		toCache[id] = found[id]
 	}
 	c.cache.putBatch(toCache, c.now())
 
-	for id, chs := range waiters {
+	for id, chs := range b.waiters {
 		media := found[id]
 		for _, ch := range chs {
 			ch <- anilistAnswer{media: media}
@@ -502,33 +501,33 @@ func (c *AniListClient) waitCooldown(ctx context.Context) error {
 	until := c.cooldownUntil
 	c.mu.Unlock()
 	if wait := until.Sub(c.now()); wait > 0 {
-		return wrapWaitError(ctx, c.sleep(ctx, wait))
+		if err := c.sleep(ctx, wait); err != nil {
+			return fmt.Errorf("%w: AniList cooldown wait: %v", ErrRateLimited, err)
+		}
 	}
 	return nil
 }
 
-func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*AniListMedia, error) {
+func (c *AniListClient) waitGateAndCooldown(ctx context.Context) error {
 	if err := c.gate.check(c.now()); err != nil {
-		return nil, err
+		return err
 	}
 	if err := c.waitCooldown(ctx); err != nil {
-		return nil, err
+		return err
 	}
-	if err := c.gate.check(c.now()); err != nil {
+	return c.gate.check(c.now())
+}
+
+func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*AniListMedia, error) {
+	if err := c.waitGateAndCooldown(ctx); err != nil {
 		return nil, err
 	}
 	if err := c.limiter.Wait(ctx); err != nil {
-		return nil, wrapWaitError(ctx, err)
+		return nil, fmt.Errorf("%w: %v", ErrRateLimited, err)
 	}
 	// Re-check pause and cooldown after waking from limiter.Wait so queued
 	// batches never fire into an active 429 pause or reset window.
-	if err := c.gate.check(c.now()); err != nil {
-		return nil, err
-	}
-	if err := c.waitCooldown(ctx); err != nil {
-		return nil, err
-	}
-	if err := c.gate.check(c.now()); err != nil {
+	if err := c.waitGateAndCooldown(ctx); err != nil {
 		return nil, err
 	}
 
@@ -554,9 +553,6 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -598,10 +594,11 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 	if err := json.Unmarshal(body, &decoded); err != nil {
 		return nil, fmt.Errorf("%w: decode AniList JSON: %v", ErrUnusableAnswer, err)
 	}
-	if len(decoded.Errors) > 0 && len(decoded.Data.Page.Media) == 0 {
+	if len(decoded.Errors) > 0 {
 		for _, e := range decoded.Errors {
 			if e.Status == http.StatusTooManyRequests {
-				c.gate.pauseUntil(c.now().Add(anilistDefaultPause), "GraphQL 429")
+				wait := parseRetryAfter(resp.Header.Get("Retry-After"), c.now(), anilistDefaultPause)
+				c.gate.pauseUntil(c.now().Add(wait), "GraphQL 429")
 				return nil, ErrRateLimited
 			}
 			if e.Status >= 500 {

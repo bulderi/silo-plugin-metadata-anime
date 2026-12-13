@@ -379,3 +379,36 @@ func TestMALClientCacheSeparatesOfficialAndJikanAndMapsLimiterOverflow(t *testin
 		t.Fatalf("limiter deadline overflow error = %v, want ErrRateLimited", err)
 	}
 }
+
+func TestMALClientCancelDuringBodyReadReturnsCanceled(t *testing.T) {
+	t.Parallel()
+
+	headersSent := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "1024")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":1`))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		close(headersSent)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	client := NewMALClient(
+		WithMALBaseURL(srv.URL),
+		WithMALHTTPClient(srv.Client()),
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-headersSent
+		cancel()
+	}()
+
+	_, err := client.Fetch(ctx, 1, "official-key")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Fetch canceled during body read error = %v, want context.Canceled", err)
+	}
+}

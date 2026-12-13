@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -541,5 +542,34 @@ func TestClientGetImagesSeasonWithMALOnlyAndRatingWeightingSeparation(t *testing
 	score, votes := aggregateAniListRating([]*AniListMedia{s1, s2NoStats}, MultiSeasonWeighted)
 	if score != 90 || votes != 50000 {
 		t.Fatalf("aggregateAniListRating(mixed votes + popularity) = (%v, %d), want (90, 50000)", score, votes)
+	}
+}
+
+func TestClientGetImagesPropagatesMALAuthFailureAfterAniListSuccess(t *testing.T) {
+	t.Parallel()
+
+	malHandler := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+	}
+	client, _, _ := newMockProviderHarness(t, sampleMultiSeasonAniList(), malHandler)
+	cfg := DefaultConfig()
+	cfg.MALClientID = "bad-key"
+	client.SetConfig(cfg)
+
+	if _, err := client.GetImages(context.Background(), ImageRequest{
+		ContentType: "series",
+		ExternalIDs: map[string]string{"tvdb": "70001"},
+	}); !errors.Is(err, ErrKeyRejected) {
+		t.Fatalf("GetImages(AniList ok + MAL 401) error = %v, want ErrKeyRejected", err)
+	}
+
+	s2 := 2
+	if _, err := client.GetImages(context.Background(), ImageRequest{
+		ContentType:  "series",
+		ExternalIDs:  map[string]string{"tvdb": "70001"},
+		SeasonNumber: &s2,
+	}); !errors.Is(err, ErrKeyRejected) {
+		t.Fatalf("GetImages(season 2, AniList ok + MAL 401) error = %v, want ErrKeyRejected", err)
 	}
 }

@@ -125,8 +125,7 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 		return nil, nil
 	}
 
-	extIDs := normalizeExternalIDs(req.ExternalIDs)
-	mapping, err := c.mapper.Lookup(ctx, string(kind), extIDs)
+	mapping, err := c.mapper.lookup(ctx, kind, normalizeExternalIDs(req.ExternalIDs))
 	if err != nil {
 		return nil, err
 	}
@@ -185,8 +184,7 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 		return nil, nil
 	}
 
-	extIDs := normalizeExternalIDs(req.ExternalIDs)
-	mapping, err := c.mapper.Lookup(ctx, string(kind), extIDs)
+	mapping, err := c.mapper.lookup(ctx, kind, normalizeExternalIDs(req.ExternalIDs))
 	if err != nil {
 		return nil, err
 	}
@@ -209,51 +207,14 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 		images = append(images, img)
 	}
 
-	// Season-scoped gallery request: emit only season-matched posters (Silo's
-	// FetchSeasonImages accepts poster/backdrop with matching SeasonNumber).
-	if req.SeasonNumber != nil && kind == contentKindSeries {
-		want := *req.SeasonNumber
-		if cfg.EnableAniList {
-			alIDs := mapping.AniListIDs()
-			if len(alIDs) > 0 {
-				fetched, err := c.anilist.FetchMany(ctx, alIDs)
-				if err != nil {
-					return nil, err
-				}
-				seasonByID := mapping.SeasonMap()
-				for _, id := range alIDs {
-					m := fetched[id]
-					if m == nil {
-						continue
-					}
-					if s, ok := seasonByID[id]; ok && s == want {
-						seasonCopy := s
-						if u := m.BestCoverURL(); u != "" {
-							addImage(Image{Kind: "poster", URL: u, SeasonNumber: &seasonCopy})
-						}
-					}
-				}
-			}
-		}
-		if cfg.UseMAL() {
-			if malID := mapping.MALIDForSeason(want); malID > 0 {
-				m, err := c.mal.Fetch(ctx, malID, cfg.MALClientID)
-				if err != nil {
-					if len(images) == 0 {
-						return nil, err
-					}
-				} else if m != nil && m.PosterURL != "" {
-					seasonCopy := want
-					addImage(Image{Kind: "poster", URL: m.PosterURL, SeasonNumber: &seasonCopy})
-				}
-			}
-		}
-		return images, nil
+	seasonScoped := req.SeasonNumber != nil && kind == contentKindSeries
+	var wantSeason int
+	if seasonScoped {
+		wantSeason = *req.SeasonNumber
 	}
 
 	if cfg.EnableAniList {
-		alIDs := mapping.AniListIDs()
-		if len(alIDs) > 0 {
+		if alIDs := mapping.AniListIDs(); len(alIDs) > 0 {
 			fetched, err := c.anilist.FetchMany(ctx, alIDs)
 			if err != nil {
 				return nil, err
@@ -262,6 +223,15 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 			for idx, id := range alIDs {
 				m := fetched[id]
 				if m == nil {
+					continue
+				}
+				if seasonScoped {
+					if s, ok := seasonByID[id]; ok && s == wantSeason {
+						if u := m.BestCoverURL(); u != "" {
+							seasonCopy := s
+							addImage(Image{Kind: "poster", URL: u, SeasonNumber: &seasonCopy})
+						}
+					}
 					continue
 				}
 				if idx == 0 {
@@ -275,8 +245,8 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 				}
 				if kind == contentKindSeries {
 					if s, ok := seasonByID[id]; ok && s > 0 {
-						seasonCopy := s
 						if u := m.BestCoverURL(); u != "" {
+							seasonCopy := s
 							addImage(Image{Kind: "poster", URL: u, SeasonNumber: &seasonCopy})
 						}
 					}
@@ -286,14 +256,20 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 	}
 
 	if cfg.UseMAL() {
-		if malID := mapping.Primary().MALID; malID > 0 {
+		malID := mapping.Primary().MALID
+		var seasonPtr *int
+		if seasonScoped {
+			malID = mapping.MALIDForSeason(wantSeason)
+			s := wantSeason
+			seasonPtr = &s
+		}
+		if malID > 0 {
 			m, err := c.mal.Fetch(ctx, malID, cfg.MALClientID)
 			if err != nil {
-				if len(images) == 0 {
-					return nil, err
-				}
-			} else if m != nil && m.PosterURL != "" {
-				addImage(Image{Kind: "poster", URL: m.PosterURL})
+				return nil, err
+			}
+			if m != nil && m.PosterURL != "" {
+				addImage(Image{Kind: "poster", URL: m.PosterURL, SeasonNumber: seasonPtr})
 			}
 		}
 	}

@@ -149,6 +149,9 @@ func (c *MALClient) Fetch(ctx context.Context, malID int, clientID string) (*MAL
 	if malID <= 0 {
 		return nil, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	clientID = strings.TrimSpace(clientID)
 	key := malCacheKey{id: malID, official: clientID != ""}
 
@@ -226,6 +229,9 @@ func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, malMaxBodyBytes+1))
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
 		return nil, false, fmt.Errorf("%w: read %s body: %v", ErrUnavailable, label, err)
 	}
 	if len(body) > malMaxBodyBytes {
