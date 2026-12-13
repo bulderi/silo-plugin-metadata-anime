@@ -68,7 +68,7 @@ func buildResult(kind contentKind, alMedia []*AniListMedia, malMedia *MALMedia, 
 			res.Videos = collectAniListVideos(alMedia)
 		}
 		if cfg.IncludeArtwork {
-			res.PosterURL = httpsURL(primary.BestCoverURL())
+			res.PosterURL = ValidHTTPSURL(primary.BestCoverURL())
 		}
 	}
 
@@ -135,7 +135,7 @@ func buildResult(kind contentKind, alMedia []*AniListMedia, malMedia *MALMedia, 
 			}}
 		}
 		if cfg.IncludeArtwork && res.PosterURL == "" {
-			res.PosterURL = httpsURL(malMedia.PosterURL)
+			res.PosterURL = ValidHTTPSURL(malMedia.PosterURL)
 		}
 	}
 
@@ -336,7 +336,7 @@ func collectAniListPeople(m *AniListMedia) []Person {
 				Kind:      "actor",
 				Character: charName,
 				SortOrder: order,
-				PhotoURL:  httpsURL(va.Image.Large),
+				PhotoURL:  ValidHTTPSURL(va.Image.Large),
 			})
 			order++
 			break // primary Japanese voice actor per character
@@ -361,7 +361,7 @@ func collectAniListPeople(m *AniListMedia) []Person {
 			Name:      name,
 			Kind:      kind,
 			SortOrder: order,
-			PhotoURL:  httpsURL(edge.Node.Image.Large),
+			PhotoURL:  ValidHTTPSURL(edge.Node.Image.Large),
 		})
 		order++
 	}
@@ -534,7 +534,9 @@ func cleanStringList(items []string) []string {
 	return out
 }
 
-func httpsURL(raw string) string {
+// ValidHTTPSURL trims raw and returns it if it is a valid HTTPS URL with a
+// non-empty host, no userinfo, and no ASCII control bytes; otherwise it returns "".
+func ValidHTTPSURL(raw string) string {
 	u := strings.TrimSpace(raw)
 	if !strings.HasPrefix(u, "https://") {
 		return ""

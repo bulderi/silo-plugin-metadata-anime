@@ -1,11 +1,13 @@
 package provider
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,9 +79,21 @@ func redactSecret(msg, secret string) string {
 	if secret == "" {
 		return msg
 	}
-	out := strings.ReplaceAll(msg, secret, "[REDACTED]")
-	if escaped := url.QueryEscape(secret); escaped != secret {
-		out = strings.ReplaceAll(out, escaped, "[REDACTED]")
+	variants := make([]string, 0, 3)
+	for _, candidate := range []string{secret, url.QueryEscape(secret), url.PathEscape(secret)} {
+		if candidate != "" && !slices.Contains(variants, candidate) {
+			variants = append(variants, candidate)
+		}
+	}
+	slices.SortFunc(variants, func(a, b string) int {
+		if len(a) != len(b) {
+			return cmp.Compare(len(b), len(a))
+		}
+		return cmp.Compare(a, b)
+	})
+	out := msg
+	for _, v := range variants {
+		out = strings.ReplaceAll(out, v, "[REDACTED]")
 	}
 	return out
 }

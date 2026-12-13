@@ -529,14 +529,34 @@ func TestUnsupportedRPCsAndImageResolvers(t *testing.T) {
 	if err != nil || singleOK.GetUrl() != "https://s4.anilist.co/poster.jpg" {
 		t.Fatalf("ResolveImageURL(https) = (%q, %v)", singleOK.GetUrl(), err)
 	}
-	singleRel, err := ms.ResolveImageURL(ctx, &pluginv1.ResolveImageURLRequest{Path: "anime://poster.jpg"})
-	if err != nil || singleRel.GetUrl() != "" {
-		t.Fatalf("ResolveImageURL(non-https) = (%q, %v), want empty", singleRel.GetUrl(), err)
+	trimmedOK, err := ms.ResolveImageURL(ctx, &pluginv1.ResolveImageURLRequest{Path: "  https://s4.anilist.co/trimmed.jpg  "})
+	if err != nil || trimmedOK.GetUrl() != "https://s4.anilist.co/trimmed.jpg" {
+		t.Fatalf("ResolveImageURL(trimmed https) = (%q, %v)", trimmedOK.GetUrl(), err)
 	}
 
-	batch, err := ms.ResolveImageURLs(ctx, &pluginv1.ResolveImageURLsRequest{
-		Paths: []string{"https://s4.anilist.co/a.jpg", "http://insecure.example/b.jpg", "relative.jpg"},
-	})
+	invalidURLs := []string{
+		"",
+		"anime://poster.jpg",
+		"http://insecure.example/b.jpg",
+		"javascript:alert(1)",
+		"relative.jpg",
+		"https://",
+		"https:///etc/passwd",
+		"https://:443/a.jpg",
+		"https://user:pass@example.com/a.jpg",
+		"https://example.com/a.jpg\r\nX-Injected: 1",
+		"https://example.com/a\x00.jpg",
+		"https://example.com/a\x7f.jpg",
+	}
+	for _, raw := range invalidURLs {
+		resp, err := ms.ResolveImageURL(ctx, &pluginv1.ResolveImageURLRequest{Path: raw})
+		if err != nil || resp.GetUrl() != "" {
+			t.Fatalf("ResolveImageURL(%q) = (%q, %v), want empty", raw, resp.GetUrl(), err)
+		}
+	}
+
+	batchPaths := append([]string{"https://s4.anilist.co/a.jpg"}, invalidURLs...)
+	batch, err := ms.ResolveImageURLs(ctx, &pluginv1.ResolveImageURLsRequest{Paths: batchPaths})
 	if err != nil {
 		t.Fatalf("ResolveImageURLs() error = %v", err)
 	}

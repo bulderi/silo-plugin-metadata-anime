@@ -185,16 +185,16 @@ func FuzzHTTPSURLAndNormalizers(f *testing.F) {
 	f.Add("70001")
 	f.Add("   ")
 
-	const secret = "super-secret-token"
+	const secret = "super secret+token/1%"
 	f.Fuzz(func(t *testing.T, raw string) {
-		if u := httpsURL(raw); u != "" {
+		if u := ValidHTTPSURL(raw); u != "" {
 			parsed, err := url.Parse(u)
 			if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.Hostname() == "" || parsed.User != nil {
-				t.Fatalf("httpsURL(%q) accepted invalid URL %q", raw, u)
+				t.Fatalf("ValidHTTPSURL(%q) accepted invalid URL %q", raw, u)
 			}
 			for i := range len(u) {
 				if u[i] < 0x20 || u[i] == 0x7f {
-					t.Fatalf("httpsURL(%q) accepted control byte in %q", raw, u)
+					t.Fatalf("ValidHTTPSURL(%q) accepted control byte in %q", raw, u)
 				}
 			}
 		}
@@ -229,7 +229,9 @@ func FuzzHTTPSURLAndNormalizers(f *testing.F) {
 		_ = cleanDescription(raw)
 
 		redacted := redactSecret(raw, secret)
-		if strings.Contains(redacted, secret) {
+		if strings.Contains(redacted, secret) ||
+			strings.Contains(redacted, url.QueryEscape(secret)) ||
+			strings.Contains(redacted, url.PathEscape(secret)) {
 			t.Fatalf("redactSecret left secret in %q", redacted)
 		}
 	})

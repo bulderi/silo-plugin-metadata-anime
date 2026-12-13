@@ -153,6 +153,9 @@ func (c *MALClient) Fetch(ctx context.Context, malID int, clientID string) (*MAL
 		return nil, err
 	}
 	clientID = strings.TrimSpace(clientID)
+	if clientID != "" && !isValidHeaderSecret(clientID) {
+		return nil, fmt.Errorf("%w: MAL API invalid client ID", ErrKeyRejected)
+	}
 	key := malCacheKey{id: malID, official: clientID != ""}
 
 	now := c.now()
@@ -181,6 +184,9 @@ func (c *MALClient) Fetch(ctx context.Context, malID int, clientID string) (*MAL
 }
 
 func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter, clientID, label string) ([]byte, bool, error) {
+	if clientID != "" && !isValidHeaderSecret(clientID) {
+		return nil, false, fmt.Errorf("%w: %s invalid client ID", ErrKeyRejected, label)
+	}
 	if err := c.gate.check(c.now()); err != nil {
 		return nil, false, err
 	}
@@ -194,10 +200,6 @@ func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter
 	// hit an upstream that just returned HTTP 429.
 	if err := c.gate.check(c.now()); err != nil {
 		return nil, false, err
-	}
-
-	if clientID != "" && !isValidHeaderSecret(clientID) {
-		return nil, false, fmt.Errorf("%w: %s invalid client ID", ErrKeyRejected, label)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)

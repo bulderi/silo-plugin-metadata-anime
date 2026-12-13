@@ -12,7 +12,6 @@ import (
 	_ "embed"
 	"errors"
 	"math"
-	"net/url"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -100,7 +99,7 @@ func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesR
 // ResolveImageURL echoes valid remote HTTPS URLs unchanged; AniList and MAL
 // artwork URLs are directly fetchable by Silo.
 func (s *metadataServer) ResolveImageURL(_ context.Context, req *pluginv1.ResolveImageURLRequest) (*pluginv1.ResolveImageURLResponse, error) {
-	if u := validHTTPSURL(req.GetPath()); u != "" {
+	if u := provider.ValidHTTPSURL(req.GetPath()); u != "" {
 		return &pluginv1.ResolveImageURLResponse{Url: u}, nil
 	}
 	return &pluginv1.ResolveImageURLResponse{}, nil
@@ -109,28 +108,11 @@ func (s *metadataServer) ResolveImageURL(_ context.Context, req *pluginv1.Resolv
 func (s *metadataServer) ResolveImageURLs(_ context.Context, req *pluginv1.ResolveImageURLsRequest) (*pluginv1.ResolveImageURLsResponse, error) {
 	resolved := make(map[string]string, len(req.GetPaths()))
 	for _, raw := range req.GetPaths() {
-		if u := validHTTPSURL(raw); u != "" {
+		if u := provider.ValidHTTPSURL(raw); u != "" {
 			resolved[raw] = u
 		}
 	}
 	return &pluginv1.ResolveImageURLsResponse{Urls: resolved}, nil
-}
-
-func validHTTPSURL(raw string) string {
-	u := strings.TrimSpace(raw)
-	if !strings.HasPrefix(u, "https://") {
-		return ""
-	}
-	for i := range len(u) {
-		if u[i] < 0x20 || u[i] == 0x7f {
-			return ""
-		}
-	}
-	parsed, err := url.Parse(u)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.Hostname() == "" || parsed.User != nil {
-		return ""
-	}
-	return u
 }
 
 func (s *metadataServer) GetPersonDetail(context.Context, *pluginv1.GetPersonDetailRequest) (*pluginv1.GetPersonDetailResponse, error) {

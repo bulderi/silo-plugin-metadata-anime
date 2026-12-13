@@ -188,7 +188,7 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 	seenURL := make(map[string]struct{})
 	var images []Image
 	addImage := func(img Image) {
-		img.URL = httpsURL(img.URL)
+		img.URL = ValidHTTPSURL(img.URL)
 		if img.URL == "" {
 			return
 		}

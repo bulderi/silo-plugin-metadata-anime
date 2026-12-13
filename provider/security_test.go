@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 func TestConfinedCheckRedirectRejectsSchemeDowngradeUserinfoAndLoop(t *testing.T) {
@@ -141,6 +143,95 @@ func TestMALClientRedactsClientIDInErrorsAndRejectsInvalidChars(t *testing.T) {
 		}
 		if hits.Load() != 0 {
 			t.Fatalf("server received %d request(s) for invalid client IDs, want 0", hits.Load())
+		}
+	})
+
+	t.Run("invalid client ID returns ErrKeyRejected while paused and spares limiter quota", func(t *testing.T) {
+		t.Parallel()
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":1,"title":"Test Anime"}`))
+		}))
+		defer srv.Close()
+
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		client := NewMALClient(
+			WithMALBaseURL(srv.URL),
+			WithMALHTTPClient(srv.Client()),
+			WithMALClock(func() time.Time { return now }),
+		)
+		// Give the limiter a single burst token with a 1-hour refill interval and
+		// pause the gate so both checks would fail if validation ran after them.
+		client.malLimiter = rate.NewLimiter(rate.Every(time.Hour), 1)
+		client.gate.pauseUntil(now.Add(time.Minute), "test 429")
+
+		for _, bad := range []string{"bad\r\nX-Injected: 1", "bad\x00id", "bad\x7f"} {
+			if _, err := client.Fetch(context.Background(), 1, bad); !errors.Is(err, ErrKeyRejected) {
+				t.Fatalf("Fetch(%q) while paused = %v, want ErrKeyRejected", bad, err)
+			}
+			if _, _, err := client.doGet(context.Background(), srv.URL+"/anime/1", client.malLimiter, bad, "MAL API"); !errors.Is(err, ErrKeyRejected) {
+				t.Fatalf("doGet(%q) while paused = %v, want ErrKeyRejected", bad, err)
+			}
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("server received %d request(s) while paused with invalid client IDs, want 0", hits.Load())
+		}
+
+		// Lifting the pause must still allow an immediate valid Fetch using the
+		// single untouched burst token (proving invalid calls consumed no quota).
+		client.ResetPause()
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		media, err := client.Fetch(ctx, 1, "valid-client-id")
+		if err != nil || media == nil || media.ID != 1 {
+			t.Fatalf("Fetch(valid) after invalid calls = (%+v, %v), want media ID 1 using untouched limiter token", media, err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("server received %d request(s), want 1", hits.Load())
+		}
+
+		// Even with zero limiter burst (where Wait fails immediately), invalid
+		// client IDs still return ErrKeyRejected instead of ErrRateLimited.
+		client.malLimiter = rate.NewLimiter(0, 0)
+		if _, err := client.Fetch(context.Background(), 2, "bad\nid"); !errors.Is(err, ErrKeyRejected) {
+			t.Fatalf("Fetch(invalid) with zero-burst limiter = %v, want ErrKeyRejected", err)
+		}
+	})
+}
+
+func TestRedactSecretCoversRawQueryAndPathEncoding(t *testing.T) {
+	t.Parallel()
+
+	t.Run("spaces encoded as raw, plus, and percent-20", func(t *testing.T) {
+		t.Parallel()
+		const secret = "mal secret token"
+		msg := "raw=" + secret + " query=" + url.QueryEscape(secret) + " path=" + url.PathEscape(secret)
+		got := redactSecret(msg, secret)
+		want := "raw=[REDACTED] query=[REDACTED] path=[REDACTED]"
+		if got != want {
+			t.Fatalf("redactSecret() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("special characters and percent prefix overlap", func(t *testing.T) {
+		t.Parallel()
+		for _, secret := range []string{"tok+1/2=3&4%5", "my secret+val/1%2", "secret%"} {
+			msg := "raw=" + secret + " query=" + url.QueryEscape(secret) + " path=" + url.PathEscape(secret)
+			got := redactSecret(msg, secret)
+			want := "raw=[REDACTED] query=[REDACTED] path=[REDACTED]"
+			if got != want {
+				t.Fatalf("redactSecret(%q) = %q, want %q", secret, got, want)
+			}
+		}
+	})
+
+	t.Run("empty secret leaves message unchanged", func(t *testing.T) {
+		t.Parallel()
+		const msg = "unchanged error message"
+		if got := redactSecret(msg, ""); got != msg {
+			t.Fatalf("redactSecret(empty) = %q, want %q", got, msg)
 		}
 	})
 }
@@ -289,8 +380,8 @@ func TestHTTPSURLRejectsMalformedAndDangerousURLs(t *testing.T) {
 	t.Parallel()
 
 	valid := "https://s4.anilist.co/file/poster.jpg"
-	if got := httpsURL("  " + valid + "  "); got != valid {
-		t.Fatalf("httpsURL(valid) = %q, want %q", got, valid)
+	if got := ValidHTTPSURL("  " + valid + "  "); got != valid {
+		t.Fatalf("ValidHTTPSURL(valid) = %q, want %q", got, valid)
 	}
 
 	invalid := []string{
@@ -304,8 +395,8 @@ func TestHTTPSURLRejectsMalformedAndDangerousURLs(t *testing.T) {
 		"javascript:alert(1)",
 	}
 	for _, raw := range invalid {
-		if got := httpsURL(raw); got != "" {
-			t.Fatalf("httpsURL(%q) = %q, want empty", raw, got)
+		if got := ValidHTTPSURL(raw); got != "" {
+			t.Fatalf("ValidHTTPSURL(%q) = %q, want empty", raw, got)
 		}
 	}
 }
