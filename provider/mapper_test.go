@@ -387,6 +387,162 @@ func TestIDMapperDiskCacheLoadAndStaleFallback(t *testing.T) {
 	}
 }
 
+func TestIDMapperPersistsETagAcrossRestartsAndTouchesOn304(t *testing.T) {
+	t.Parallel()
+	cachePath := filepath.Join(t.TempDir(), "anime-list-mini.json")
+	ctx := context.Background()
+
+	var (
+		hits      atomic.Int32
+		sawETag   atomic.Bool
+		return304 atomic.Bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if return304.Load() && r.Header.Get("If-None-Match") == `"persisted-v1"` {
+			sawETag.Store(true)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"persisted-v1"`)
+		_, _ = w.Write([]byte(testFribbJSON))
+	}))
+	defer srv.Close()
+
+	// Cold fetch writes both mapping JSON and .etag sidecar.
+	m1 := NewIDMapper(
+		WithMappingURL(srv.URL),
+		WithMappingHTTPClient(srv.Client()),
+		WithMappingCachePath(cachePath),
+		WithMappingMinEntries(1),
+	)
+	if _, err := m1.Lookup(ctx, "movie", map[string]string{"tmdb": "90100"}); err != nil {
+		t.Fatalf("m1 Lookup error = %v", err)
+	}
+
+	// Simulate plugin restart after >24h: new mapper loads persisted ETag and gets 304.
+	stale := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(cachePath, stale, stale); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+	return304.Store(true)
+	m2 := NewIDMapper(
+		WithMappingURL(srv.URL),
+		WithMappingHTTPClient(srv.Client()),
+		WithMappingCachePath(cachePath),
+		WithMappingMinEntries(1),
+	)
+	if res, err := m2.Lookup(ctx, "movie", map[string]string{"tmdb": "90100"}); err != nil || res.Primary().AniListID != 2100 {
+		t.Fatalf("m2 Lookup after restart = (%+v, %v)", res, err)
+	}
+	if !sawETag.Load() {
+		t.Fatal("expected restarted mapper to send persisted ETag in If-None-Match")
+	}
+
+	// Because 304 touched mtime, a third restart within 24h needs 0 network calls.
+	m3 := NewIDMapper(
+		WithMappingURL(srv.URL),
+		WithMappingHTTPClient(srv.Client()),
+		WithMappingCachePath(cachePath),
+		WithMappingMinEntries(1),
+	)
+	if res, err := m3.Lookup(ctx, "movie", map[string]string{"tmdb": "90100"}); err != nil || res.Primary().AniListID != 2100 {
+		t.Fatalf("m3 Lookup = (%+v, %v)", res, err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("hits after 304 touch + restart = %d, want 2", hits.Load())
+	}
+}
+
+func TestIDMapperTMDBSeasonsAndZeroAniListIDTieBreakAndLongSeries(t *testing.T) {
+	t.Parallel()
+
+	// Verify TMDB-only season sorting & S0 filtering, AniListID==0 sorted after valid IDs,
+	// and >12 seasons preserved (up to 50).
+	body := `[
+		{"type":"TV","anilist_id":5002,"mal_id":6002,"themoviedb_id":{"tv":88001},"season":{"tmdb":2}},
+		{"type":"SPECIAL","anilist_id":5000,"mal_id":6000,"themoviedb_id":{"tv":88001},"season":{"tmdb":0}},
+		{"type":"TV","anilist_id":5001,"mal_id":6001,"themoviedb_id":{"tv":88001},"season":{"tmdb":1}},
+		{"type":"MOVIE","anilist_id":0,"mal_id":7001,"themoviedb_id":{"movie":[99001]}},
+		{"type":"MOVIE","anilist_id":7100,"mal_id":7002,"themoviedb_id":{"movie":[99001]}},
+		{"type":"TV","anilist_id":8001,"mal_id":9001,"tvdb_id":77777,"season":{"tvdb":1}},
+		{"type":"TV","anilist_id":8002,"mal_id":9002,"tvdb_id":77777,"season":{"tvdb":2}},
+		{"type":"TV","anilist_id":8003,"mal_id":9003,"tvdb_id":77777,"season":{"tvdb":3}},
+		{"type":"TV","anilist_id":8004,"mal_id":9004,"tvdb_id":77777,"season":{"tvdb":4}},
+		{"type":"TV","anilist_id":8005,"mal_id":9005,"tvdb_id":77777,"season":{"tvdb":5}},
+		{"type":"TV","anilist_id":8006,"mal_id":9006,"tvdb_id":77777,"season":{"tvdb":6}},
+		{"type":"TV","anilist_id":8007,"mal_id":9007,"tvdb_id":77777,"season":{"tvdb":7}},
+		{"type":"TV","anilist_id":8008,"mal_id":9008,"tvdb_id":77777,"season":{"tvdb":8}},
+		{"type":"TV","anilist_id":8009,"mal_id":9009,"tvdb_id":77777,"season":{"tvdb":9}},
+		{"type":"TV","anilist_id":8010,"mal_id":9010,"tvdb_id":77777,"season":{"tvdb":10}},
+		{"type":"TV","anilist_id":8011,"mal_id":9011,"tvdb_id":77777,"season":{"tvdb":11}},
+		{"type":"TV","anilist_id":8012,"mal_id":9012,"tvdb_id":77777,"season":{"tvdb":12}},
+		{"type":"TV","anilist_id":8013,"mal_id":9013,"tvdb_id":77777,"season":{"tvdb":13}},
+		{"type":"TV","anilist_id":8014,"mal_id":9014,"tvdb_id":77777,"season":{"tvdb":14}}
+	]`
+	mapper, _ := newTestMapper(t, body)
+	ctx := context.Background()
+
+	// TMDB-only series uses season.tmdb for sorting, S0 filtering, and SeasonMap.
+	tmdbSeries, err := mapper.Lookup(ctx, "series", map[string]string{"tmdb": "88001"})
+	if err != nil {
+		t.Fatalf("Lookup(tmdb series) error = %v", err)
+	}
+	if want := []int{5001, 5002}; !reflect.DeepEqual(tmdbSeries.AniListIDs(), want) {
+		t.Fatalf("tmdbSeries AniListIDs = %v, want %v", tmdbSeries.AniListIDs(), want)
+	}
+	if want := map[int]int{5001: 1, 5002: 2}; !reflect.DeepEqual(tmdbSeries.SeasonMap(), want) {
+		t.Fatalf("tmdbSeries SeasonMap = %v, want %v", tmdbSeries.SeasonMap(), want)
+	}
+
+	// Movie with both AniListID==0 (MAL-only) and valid AniListID==7100 must prefer 7100.
+	movie, err := mapper.Lookup(ctx, "movie", map[string]string{"tmdb": "99001"})
+	if err != nil {
+		t.Fatalf("Lookup(movie tiebreak) error = %v", err)
+	}
+	if movie.Primary().AniListID != 7100 {
+		t.Fatalf("movie primary = %+v, want AniListID 7100 ahead of AniListID 0", movie.Primary())
+	}
+
+	// Long series with 14 seasons must not be truncated at 12.
+	longSeries, err := mapper.Lookup(ctx, "series", map[string]string{"tvdb": "77777"})
+	if err != nil {
+		t.Fatalf("Lookup(long series) error = %v", err)
+	}
+	if len(longSeries.Entries) != 14 {
+		t.Fatalf("longSeries len = %d, want 14", len(longSeries.Entries))
+	}
+}
+
+func TestIDMapperBlocksCrossOriginRedirect(t *testing.T) {
+	t.Parallel()
+
+	var evilHits atomic.Int32
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHits.Add(1)
+		_, _ = w.Write([]byte(testFribbJSON))
+	}))
+	defer evilSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evilSrv.URL, http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	mapper := NewIDMapper(
+		WithMappingURL(redirSrv.URL),
+		WithMappingCachePath(""),
+		WithMappingMinEntries(1),
+	)
+	_, err := mapper.Lookup(context.Background(), "movie", map[string]string{"tmdb": "90100"})
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Lookup on cross-origin redirect error = %v, want ErrUnavailable", err)
+	}
+	if evilHits.Load() != 0 {
+		t.Fatalf("cross-origin redirect target received %d request(s), want 0", evilHits.Load())
+	}
+}
+
 func TestIDMapperRejectsTruncatedFileOnColdStart(t *testing.T) {
 	t.Parallel()
 	mapper, _ := newTestMapper(t, `[{"type":"TV","anilist_id":1,"tvdb_id":1}]`, WithMappingMinEntries(100))

@@ -20,7 +20,6 @@ func RatingSourceKeys() []string {
 type Request struct {
 	ExternalIDs map[string]string
 	ContentType string // "movie" or "series"
-	Language    string
 }
 
 // ImageRequest is one artwork lookup for an already identified item or season.
@@ -28,7 +27,6 @@ type ImageRequest struct {
 	ExternalIDs  map[string]string
 	ContentType  string // "movie" or "series"
 	SeasonNumber *int
-	Language     string
 }
 
 // RatingSource holds one rating source normalized to Silo's 0-100 scale.
@@ -66,18 +64,15 @@ type Video struct {
 
 // Image represents a remote artwork candidate returned by GetImages.
 type Image struct {
-	Kind         string // "poster", "backdrop", "banner"
+	Kind         string // "poster", "banner"
 	URL          string
-	Language     string
-	Width        int
-	Height       int
 	SeasonNumber *int
 }
 
 // Result is what one anime enrichment lookup contributes. Every field is
 // optional: Silo merges scalar fields fill-empty, unions studios and keywords,
-// and merges rating sources per key. Identity fields (ProviderIds) are never
-// returned by this enrichment-only provider.
+// and merges rating sources per key. Identity fields (ProviderIds) and
+// unioned Countries are never emitted by this enrichment-only provider.
 type Result struct {
 	OriginalTitle    string
 	TitleAliases     []TitleAlias
@@ -91,12 +86,10 @@ type Result struct {
 	OriginalLanguage string
 	Genres           []string
 	Studios          []string
-	Countries        []string
 	Keywords         []string
 	ShowStatus       string // "Continuing" or "Ended"
 	RatingSources    map[string]RatingSource
 	People           []Person
 	Videos           []Video
 	PosterURL        string
-	BackdropURL      string
 }

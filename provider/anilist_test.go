@@ -493,3 +493,57 @@ func TestAniListClientErrorResponses(t *testing.T) {
 		})
 	}
 }
+
+func TestAniListClientPartialCachePropagatesUnusableAnswerAndBlocksCrossOriginRedirect(t *testing.T) {
+	t.Parallel()
+
+	// 1) Partial cache hit + unusable response for missing ID must propagate ErrUnusableAnswer.
+	var returnBad atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if returnBad.Load() {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html>garbled</html>`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"Page":{"media":[{"id":1,"averageScore":80}]}}}`))
+	}))
+	defer srv.Close()
+
+	client := NewAniListClient(
+		WithAniListEndpoint(srv.URL),
+		WithAniListHTTPClient(srv.Client()),
+		WithAniListBatchWindow(5*time.Millisecond),
+	)
+	if _, err := client.FetchMany(context.Background(), []int{1}); err != nil {
+		t.Fatalf("warm cache FetchMany error = %v", err)
+	}
+	returnBad.Store(true)
+	if _, err := client.FetchMany(context.Background(), []int{1, 2}); !errors.Is(err, ErrUnusableAnswer) {
+		t.Fatalf("FetchMany(1 cached, 2 garbled) error = %v, want ErrUnusableAnswer", err)
+	}
+
+	// 2) Default HTTP client blocks cross-origin redirects.
+	var evilHits atomic.Int32
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHits.Add(1)
+		_, _ = w.Write([]byte(`{"data":{"Page":{"media":[]}}}`))
+	}))
+	defer evilSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evilSrv.URL, http.StatusTemporaryRedirect)
+	}))
+	defer redirSrv.Close()
+
+	confined := NewAniListClient(
+		WithAniListEndpoint(redirSrv.URL),
+		WithAniListBatchWindow(5*time.Millisecond),
+	)
+	if _, err := confined.FetchMany(context.Background(), []int{1}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("FetchMany cross-origin redirect error = %v, want ErrUnavailable", err)
+	}
+	if evilHits.Load() != 0 {
+		t.Fatalf("cross-origin redirect target received %d request(s), want 0", evilHits.Load())
+	}
+}

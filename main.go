@@ -48,7 +48,6 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 	result, err := s.client.GetMetadata(ctx, provider.Request{
 		ExternalIDs: stringMapFromStruct(req.GetProviderIds()),
 		ContentType: req.GetItemType(),
-		Language:    req.GetLanguage(),
 	})
 	if err != nil {
 		return nil, lookupStatus(err)
@@ -74,7 +73,6 @@ func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesR
 		ExternalIDs:  stringMapFromStruct(req.GetProviderIds()),
 		ContentType:  req.GetItemType(),
 		SeasonNumber: season,
-		Language:     req.GetLanguage(),
 	})
 	if err != nil {
 		return nil, lookupStatus(err)
@@ -85,11 +83,8 @@ func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesR
 	records := make([]*pluginv1.ImageRecord, 0, len(images))
 	for _, img := range images {
 		rec := &pluginv1.ImageRecord{
-			Kind:     img.Kind,
-			Url:      img.URL,
-			Language: img.Language,
-			Width:    int32(img.Width),
-			Height:   int32(img.Height),
+			Kind: img.Kind,
+			Url:  img.URL,
 		}
 		if img.SeasonNumber != nil {
 			n := int32(*img.SeasonNumber)
@@ -136,6 +131,10 @@ func (s *metadataServer) GetEpisodes(context.Context, *pluginv1.GetEpisodesReque
 func lookupStatus(err error) error {
 	var code codes.Code
 	switch {
+	case errors.Is(err, context.Canceled):
+		code = codes.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		code = codes.DeadlineExceeded
 	case errors.Is(err, provider.ErrRateLimited):
 		code = codes.ResourceExhausted
 	case errors.Is(err, provider.ErrKeyRejected):
@@ -289,14 +288,12 @@ func metadataItemFromResult(result *provider.Result, itemType string) (*pluginv1
 		OriginalLanguage: result.OriginalLanguage,
 		Genres:           result.Genres,
 		Studios:          result.Studios,
-		Countries:        result.Countries,
 		Status:           result.ShowStatus,
 		Ratings:          ratings,
 		Metadata:         extra,
 		People:           people,
 		Videos:           videos,
 		PosterPath:       result.PosterURL,
-		BackdropPath:     result.BackdropURL,
 	}, nil
 }
 

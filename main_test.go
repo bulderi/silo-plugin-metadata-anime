@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -297,6 +298,9 @@ func TestGetMetadataEndToEndAndEmptyProviderIDs(t *testing.T) {
 	if item.GetPosterPath() != "https://s4.anilist.co/movie.jpg" || item.GetBackdropPath() != "" {
 		t.Fatalf("artwork: poster=%q backdrop=%q", item.GetPosterPath(), item.GetBackdropPath())
 	}
+	if len(item.GetCountries()) != 0 {
+		t.Fatalf("Countries = %v, want empty (Silo unions countries across providers)", item.GetCountries())
+	}
 }
 
 func TestGetMetadataNonAnimeAndGetImagesRPC(t *testing.T) {
@@ -417,6 +421,28 @@ func TestGetMetadataGRPCStatusCodes(t *testing.T) {
 			}
 		})
 	}
+
+	// Direct and wrapped context errors map to Canceled / DeadlineExceeded.
+	if got := status.Code(lookupStatus(context.Canceled)); got != codes.Canceled {
+		t.Fatalf("lookupStatus(context.Canceled) = %v, want Canceled", got)
+	}
+	if got := status.Code(lookupStatus(fmt.Errorf("upstream: %w", context.DeadlineExceeded))); got != codes.DeadlineExceeded {
+		t.Fatalf("lookupStatus(wrapped DeadlineExceeded) = %v, want DeadlineExceeded", got)
+	}
+
+	t.Run("caller canceled context -> Canceled", func(t *testing.T) {
+		t.Parallel()
+		ms, _, _ := newTestMetadataServer(t, http.StatusOK, `{}`, http.StatusNotFound, "")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := ms.GetMetadata(ctx, &pluginv1.GetMetadataRequest{
+			ItemType:    "movie",
+			ProviderIds: mustStruct(t, map[string]any{"tmdb": "90100"}),
+		})
+		if got := status.Code(err); got != codes.Canceled {
+			t.Fatalf("GetMetadata(canceled) status = %v (%v), want %v", got, err, codes.Canceled)
+		}
+	})
 }
 
 func TestConfigFromEntries(t *testing.T) {

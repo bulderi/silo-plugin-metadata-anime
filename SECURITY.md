@@ -21,8 +21,10 @@ placeholder.
   never logs it.
 - **Network access.** The plugin contacts only `raw.githubusercontent.com`
   (for `Fribb/anime-lists/master/anime-list-mini.json`), `graphql.anilist.co`,
-  and when opted in, `api.jikan.moe` or `api.myanimelist.net`.
+  and when opted in, `api.jikan.moe` or `api.myanimelist.net`. All HTTP clients
+  reject cross-origin and scheme-downgrading redirects so credentials and
+  requests stay confined to their configured upstream host.
 - **Local state.** The plugin caches the public `anime-list-mini.json` mapping
-  file under the OS cache directory to avoid re-downloading it on restarts. All
-  other state (response caches, rate-limit pauses, and configuration) stays in
-  memory only.
+  file and its ETag under a private (`0700`) cache directory to avoid
+  re-downloading it on restarts. All other state (response caches, rate-limit
+  pauses, and configuration) stays in memory only.

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -43,13 +42,11 @@ query ($ids: [Int]) {
     media(id_in: $ids, type: ANIME) {
       id
       idMal
-      format
       status
       seasonYear
       startDate { year month day }
       endDate { year month day }
       duration
-      episodes
       countryOfOrigin
       averageScore
       meanScore
@@ -89,13 +86,11 @@ query ($ids: [Int]) {
 type AniListMedia struct {
 	ID              int          `json:"id"`
 	IDMal           int          `json:"idMal"`
-	Format          string       `json:"format"`
 	Status          string       `json:"status"`
 	SeasonYear      int          `json:"seasonYear"`
 	StartDate       AniListDate  `json:"startDate"`
 	EndDate         AniListDate  `json:"endDate"`
 	Duration        int          `json:"duration"`
-	Episodes        int          `json:"episodes"`
 	CountryOfOrigin string       `json:"countryOfOrigin"`
 	AverageScore    int          `json:"averageScore"`
 	MeanScore       int          `json:"meanScore"`
@@ -243,11 +238,6 @@ type anilistAnswer struct {
 	err   error
 }
 
-type cachedAniList struct {
-	media     *AniListMedia
-	expiresAt time.Time
-}
-
 type anilistBatch struct {
 	ids     []int
 	waiters map[int][]chan anilistAnswer
@@ -265,14 +255,13 @@ type AniListClient struct {
 	sleep       func(context.Context, time.Duration) error
 
 	limiter *rate.Limiter
+	gate    pauseGate
+	cache   *ttlCache[int, *AniListMedia]
 
 	mu            sync.Mutex
 	knownLimit    int
-	pausedUntil   time.Time
 	cooldownUntil time.Time
-	pauseLogged   bool
 	queue         *anilistBatch
-	cache         map[int]cachedAniList
 }
 
 // AniListOption configures an AniListClient.
@@ -350,14 +339,15 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 func NewAniListClient(opts ...AniListOption) *AniListClient {
 	c := &AniListClient{
 		endpoint:    DefaultAniListURL,
-		httpClient:  &http.Client{Timeout: 25 * time.Second},
+		httpClient:  newConfinedHTTPClient(25 * time.Second),
 		userAgent:   "silo-plugin-metadata-anime",
 		batchWindow: anilistBatchWindow,
 		now:         time.Now,
 		sleep:       sleepContext,
 		limiter:     rate.NewLimiter(rate.Every(time.Minute/anilistDefaultPerMin), anilistDefaultBurst),
+		gate:        pauseGate{label: "anilist"},
+		cache:       newTTLCache[int, *AniListMedia](anilistCacheTTL, anilistMaxCacheSize),
 		knownLimit:  anilistDefaultPerMin,
-		cache:       make(map[int]cachedAniList, 256),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -376,7 +366,6 @@ func (c *AniListClient) FetchMany(ctx context.Context, ids []int) (map[int]*AniL
 	seen := make(map[int]struct{}, len(ids))
 	now := c.now()
 
-	c.mu.Lock()
 	for _, id := range ids {
 		if id <= 0 {
 			continue
@@ -385,21 +374,20 @@ func (c *AniListClient) FetchMany(ctx context.Context, ids []int) (map[int]*AniL
 			continue
 		}
 		seen[id] = struct{}{}
-		if entry, ok := c.cache[id]; ok && now.Before(entry.expiresAt) {
-			if entry.media != nil {
-				out[id] = entry.media
+		if media, ok := c.cache.get(id, now); ok {
+			if media != nil {
+				out[id] = media
 			}
 			continue
 		}
 		missing = append(missing, id)
 	}
-	c.mu.Unlock()
 
 	if len(missing) == 0 {
 		return out, nil
 	}
 
-	if err := c.checkPaused(); err != nil {
+	if err := c.gate.check(now); err != nil {
 		return nil, err
 	}
 
@@ -425,35 +413,15 @@ func (c *AniListClient) FetchMany(ctx context.Context, ids []int) (map[int]*AniL
 			}
 		}
 	}
-	if firstErr != nil && len(out) == 0 {
-		return nil, firstErr
-	}
-	if errors.Is(firstErr, ErrRateLimited) || errors.Is(firstErr, ErrUnavailable) {
-		return nil, firstErr
+	if firstErr != nil {
+		if len(out) == 0 ||
+			errors.Is(firstErr, ErrRateLimited) ||
+			errors.Is(firstErr, ErrUnavailable) ||
+			errors.Is(firstErr, ErrUnusableAnswer) {
+			return nil, firstErr
+		}
 	}
 	return out, nil
-}
-
-func (c *AniListClient) checkPaused() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.now().Before(c.pausedUntil) {
-		return ErrRateLimited
-	}
-	c.pauseLogged = false
-	return nil
-}
-
-func (c *AniListClient) pauseUntil(until time.Time, reason string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if until.After(c.pausedUntil) {
-		c.pausedUntil = until
-	}
-	if !c.pauseLogged {
-		c.pauseLogged = true
-		log.Printf("anime-metadata: anilist paused until %s (%s)", c.pausedUntil.UTC().Format(time.RFC3339), reason)
-	}
 }
 
 func (c *AniListClient) enqueue(id int) <-chan anilistAnswer {
@@ -507,32 +475,17 @@ func (c *AniListClient) runBatch(ids []int, waiters map[int][]chan anilistAnswer
 		return
 	}
 
-	c.putCache(ids, found)
+	toCache := make(map[int]*AniListMedia, len(ids))
+	for _, id := range ids {
+		toCache[id] = found[id]
+	}
+	c.cache.putBatch(toCache, c.now())
+
 	for id, chs := range waiters {
 		media := found[id]
 		for _, ch := range chs {
 			ch <- anilistAnswer{media: media}
 		}
-	}
-}
-
-func (c *AniListClient) putCache(requested []int, found map[int]*AniListMedia) {
-	exp := c.now().Add(anilistCacheTTL)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.cache)+len(requested) > anilistMaxCacheSize {
-		now := c.now()
-		for k, v := range c.cache {
-			if !now.Before(v.expiresAt) {
-				delete(c.cache, k)
-			}
-		}
-		if len(c.cache)+len(requested) > anilistMaxCacheSize {
-			clear(c.cache)
-		}
-	}
-	for _, id := range requested {
-		c.cache[id] = cachedAniList{media: found[id], expiresAt: exp}
 	}
 }
 
@@ -549,22 +502,33 @@ func (c *AniListClient) waitCooldown(ctx context.Context) error {
 	until := c.cooldownUntil
 	c.mu.Unlock()
 	if wait := until.Sub(c.now()); wait > 0 {
-		return c.sleep(ctx, wait)
+		return wrapWaitError(ctx, c.sleep(ctx, wait))
 	}
 	return nil
 }
 
 func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*AniListMedia, error) {
-	if err := c.checkPaused(); err != nil {
+	if err := c.gate.check(c.now()); err != nil {
 		return nil, err
 	}
 	if err := c.waitCooldown(ctx); err != nil {
 		return nil, err
 	}
-	if err := c.checkPaused(); err != nil {
+	if err := c.gate.check(c.now()); err != nil {
 		return nil, err
 	}
 	if err := c.limiter.Wait(ctx); err != nil {
+		return nil, wrapWaitError(ctx, err)
+	}
+	// Re-check pause and cooldown after waking from limiter.Wait so queued
+	// batches never fire into an active 429 pause or reset window.
+	if err := c.gate.check(c.now()); err != nil {
+		return nil, err
+	}
+	if err := c.waitCooldown(ctx); err != nil {
+		return nil, err
+	}
+	if err := c.gate.check(c.now()); err != nil {
 		return nil, err
 	}
 
@@ -590,6 +554,9 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -597,10 +564,11 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 	if resp.StatusCode == http.StatusTooManyRequests {
 		c.observeRateLimitCap(resp.Header)
 		wait := parseRetryAfter(resp.Header.Get("Retry-After"), c.now(), anilistDefaultPause)
-		c.pauseUntil(c.now().Add(wait), "HTTP 429")
+		c.gate.pauseUntil(c.now().Add(wait), "HTTP 429")
 		return nil, ErrRateLimited
 	}
 	c.observeRateHeaders(resp.Header)
+
 	if resp.StatusCode >= 500 {
 		return nil, fmt.Errorf("%w: AniList HTTP %d", ErrUnavailable, resp.StatusCode)
 	}
@@ -633,7 +601,7 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 	if len(decoded.Errors) > 0 && len(decoded.Data.Page.Media) == 0 {
 		for _, e := range decoded.Errors {
 			if e.Status == http.StatusTooManyRequests {
-				c.pauseUntil(c.now().Add(anilistDefaultPause), "GraphQL 429")
+				c.gate.pauseUntil(c.now().Add(anilistDefaultPause), "GraphQL 429")
 				return nil, ErrRateLimited
 			}
 			if e.Status >= 500 {
@@ -682,7 +650,7 @@ func (c *AniListClient) observeRateHeaders(h http.Header) {
 					if wait <= anilistMaxInlineWait {
 						c.setCooldownUntil(resetAt)
 					} else {
-						c.pauseUntil(resetAt, "X-RateLimit-Remaining: 0")
+						c.gate.pauseUntil(resetAt, "X-RateLimit-Remaining: 0")
 					}
 					return
 				}

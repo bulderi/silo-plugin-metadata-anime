@@ -304,11 +304,11 @@ func TestClientMultiSeasonSeriesWeightedAndFirstSeason(t *testing.T) {
 	if got.ReleaseDate != "" || got.Runtime != 0 {
 		t.Fatalf("series should not set ReleaseDate (%q) or Runtime (%d)", got.ReleaseDate, got.Runtime)
 	}
-	if got.OriginalTitle != "黒の騎士" || got.OriginalLanguage != "ja" || !reflect.DeepEqual(got.Countries, []string{"JP"}) {
-		t.Fatalf("origin fields: orig=%q lang=%q countries=%v", got.OriginalTitle, got.OriginalLanguage, got.Countries)
+	if got.OriginalTitle != "黒の騎士" || got.OriginalLanguage != "ja" {
+		t.Fatalf("origin fields: orig=%q lang=%q", got.OriginalTitle, got.OriginalLanguage)
 	}
-	if got.PosterURL != "https://s4.anilist.co/file/s1-xl.jpg" || got.BackdropURL != "" {
-		t.Fatalf("artwork: poster=%q backdrop=%q", got.PosterURL, got.BackdropURL)
+	if got.PosterURL != "https://s4.anilist.co/file/s1-xl.jpg" {
+		t.Fatalf("artwork: poster=%q", got.PosterURL)
 	}
 	if len(got.People) != 4 {
 		t.Fatalf("People len = %d (%+v), want 4 (1 VA + director + creator + composer)", len(got.People), got.People)
@@ -451,7 +451,8 @@ func TestClientGetImagesPerSeasonAndSeries(t *testing.T) {
 		t.Fatalf("allImgs[3] = %+v, want season 3 poster", allImgs[3])
 	}
 
-	// Specific season 2 request returns season 2 poster and banner tagged with SeasonNumber=2.
+	// Specific season 2 request returns only season 2 poster tagged with SeasonNumber=2
+	// (no banner, matching Silo's FetchSeasonImages contract).
 	s2 := 2
 	s2Imgs, err := client.GetImages(ctx, ImageRequest{
 		ContentType:  "series",
@@ -461,14 +462,11 @@ func TestClientGetImagesPerSeasonAndSeries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetImages(series s2) error = %v", err)
 	}
-	if len(s2Imgs) != 2 || s2Imgs[0].Kind != "poster" || s2Imgs[0].URL != "https://s4.anilist.co/file/s2-xl.jpg" || *s2Imgs[0].SeasonNumber != 2 {
-		t.Fatalf("s2Imgs = %+v, want season 2 poster and banner", s2Imgs)
-	}
-	if s2Imgs[1].Kind != "banner" || s2Imgs[1].URL != "https://s4.anilist.co/file/s2-banner.jpg" || *s2Imgs[1].SeasonNumber != 2 {
-		t.Fatalf("s2Imgs[1] = %+v, want season 2 banner", s2Imgs[1])
+	if len(s2Imgs) != 1 || s2Imgs[0].Kind != "poster" || s2Imgs[0].URL != "https://s4.anilist.co/file/s2-xl.jpg" || s2Imgs[0].SeasonNumber == nil || *s2Imgs[0].SeasonNumber != 2 {
+		t.Fatalf("s2Imgs = %+v, want only season 2 poster", s2Imgs)
 	}
 
-	// Unmapped season number falls back to primary poster.
+	// Unmapped season number returns empty (no un-tagged series fallback).
 	s9 := 9
 	s9Imgs, err := client.GetImages(ctx, ImageRequest{
 		ContentType:  "series",
@@ -478,8 +476,8 @@ func TestClientGetImagesPerSeasonAndSeries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetImages(series s9) error = %v", err)
 	}
-	if len(s9Imgs) != 1 || s9Imgs[0].URL != "https://s4.anilist.co/file/s1-xl.jpg" || s9Imgs[0].SeasonNumber != nil {
-		t.Fatalf("s9Imgs = %+v, want primary fallback poster", s9Imgs)
+	if len(s9Imgs) != 0 {
+		t.Fatalf("s9Imgs = %+v, want empty for unmapped season", s9Imgs)
 	}
 
 	// Disabling IncludeArtwork suppresses GetImages completely.
@@ -492,5 +490,56 @@ func TestClientGetImagesPerSeasonAndSeries(t *testing.T) {
 	})
 	if err != nil || len(disabledImgs) != 0 {
 		t.Fatalf("GetImages(disabled) = (%+v, %v), want empty", disabledImgs, err)
+	}
+}
+
+func TestClientGetImagesSeasonWithMALOnlyAndRatingWeightingSeparation(t *testing.T) {
+	t.Parallel()
+
+	malHandler := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"data": {
+				"mal_id": 3002,
+				"title": "Black Knight S2",
+				"images": {"jpg": {"large_image_url": "https://cdn.myanimelist.net/s2.jpg"}}
+			}
+		}`))
+	}
+	client, _, _ := newMockProviderHarness(t, nil, malHandler)
+	cfg := DefaultConfig()
+	cfg.EnableAniList = false
+	cfg.EnableJikan = true
+	client.SetConfig(cfg)
+
+	s2 := 2
+	imgs, err := client.GetImages(context.Background(), ImageRequest{
+		ContentType:  "series",
+		ExternalIDs:  map[string]string{"tvdb": "70001"},
+		SeasonNumber: &s2,
+	})
+	if err != nil {
+		t.Fatalf("GetImages(MAL-only s2) error = %v", err)
+	}
+	if len(imgs) != 1 || imgs[0].URL != "https://cdn.myanimelist.net/s2.jpg" || imgs[0].SeasonNumber == nil || *imgs[0].SeasonNumber != 2 {
+		t.Fatalf("MAL-only s2 imgs = %+v, want season 2 MAL poster", imgs)
+	}
+
+	// aggregateAniListRating must not mix vote counts with popularity when one season lacks scoreDistribution.
+	s1 := &AniListMedia{
+		AverageScore: 90,
+		Popularity:   100000,
+		Stats: &AniListStat{ScoreDistribution: []struct {
+			Score  int `json:"score"`
+			Amount int `json:"amount"`
+		}{{Score: 90, Amount: 50000}}},
+	}
+	s2NoStats := &AniListMedia{
+		AverageScore: 50,
+		Popularity:   500000, // huge popularity, no vote distribution
+	}
+	score, votes := aggregateAniListRating([]*AniListMedia{s1, s2NoStats}, MultiSeasonWeighted)
+	if score != 90 || votes != 50000 {
+		t.Fatalf("aggregateAniListRating(mixed votes + popularity) = (%v, %d), want (90, 50000)", score, votes)
 	}
 }

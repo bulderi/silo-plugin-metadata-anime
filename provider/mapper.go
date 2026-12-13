@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,24 +20,126 @@ import (
 
 const (
 	// DefaultMappingURL is the daily-updated Fribb/anime-lists compact dataset
-	// mapping TVDB, TMDB, and IMDb IDs to AniList, MAL, and AniDB IDs.
+	// mapping TVDB, TMDB, and IMDb IDs to AniList and MAL IDs.
 	DefaultMappingURL = "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json"
 
 	mappingRefreshInterval = 24 * time.Hour
 	mappingRetryBackoff    = 5 * time.Minute
-	mappingMaxBytes        = 32 << 20 // 32 MiB defensive ceiling
-	mappingMinEntries      = 5000     // reject truncated upstream files
-	maxSeriesEntries       = 12       // cap multi-season AniList fan-out per series
+	mappingMaxBytes        = 32 << 20            // 32 MiB defensive ceiling
+	mappingMinEntries      = 5000                // reject truncated upstream files
+	maxSeriesEntries       = anilistMaxBatchSize // keep multi-season lookup within one 50-item AniList batch
 )
+
+type contentKind string
+
+const (
+	contentKindUnknown contentKind = ""
+	contentKindMovie   contentKind = "movie"
+	contentKindSeries  contentKind = "series"
+)
+
+func parseContentKind(raw string) contentKind {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "movie", "film":
+		return contentKindMovie
+	case "series", "show", "tv":
+		return contentKindSeries
+	default:
+		return contentKindUnknown
+	}
+}
+
+type animeMediaType string
+
+const (
+	mediaTypeTV      animeMediaType = "TV"
+	mediaTypeONA     animeMediaType = "ONA"
+	mediaTypeOVA     animeMediaType = "OVA"
+	mediaTypeSpecial animeMediaType = "SPECIAL"
+	mediaTypeMovie   animeMediaType = "MOVIE"
+)
+
+func parseAnimeMediaType(raw string) animeMediaType {
+	return animeMediaType(strings.ToUpper(strings.TrimSpace(raw)))
+}
+
+func (t animeMediaType) isMovie() bool {
+	return t == mediaTypeMovie
+}
+
+func (t animeMediaType) isMovieLike() bool {
+	switch t {
+	case mediaTypeMovie, mediaTypeOVA, mediaTypeSpecial, mediaTypeONA:
+		return true
+	default:
+		return false
+	}
+}
+
+func (t animeMediaType) isSeriesMain() bool {
+	return t == mediaTypeTV || t == mediaTypeONA
+}
+
+func (t animeMediaType) movieRank() int {
+	switch t {
+	case mediaTypeMovie:
+		return 0
+	case mediaTypeOVA:
+		return 1
+	case mediaTypeONA:
+		return 2
+	case mediaTypeSpecial:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func (t animeMediaType) seriesRank() int {
+	switch t {
+	case mediaTypeTV:
+		return 0
+	case mediaTypeONA:
+		return 1
+	case mediaTypeOVA:
+		return 2
+	case mediaTypeSpecial:
+		return 3
+	default:
+		return 4
+	}
+}
 
 // MappedEntry is one anime entry from the ID mapping index.
 type MappedEntry struct {
-	Type       string // "TV", "MOVIE", "OVA", "ONA", "SPECIAL", ...
-	AniListID  int
-	MALID      int
-	AniDBID    int
-	TVDBSeason int // >0 when known, 0 for specials or unknown
-	HasSeason  bool
+	Type          animeMediaType
+	AniListID     int
+	MALID         int
+	Season        int // resolved season number for the lookup source (>0 when known, 0 for specials)
+	HasSeason     bool
+	tvdbSeason    int
+	hasTVDBSeason bool
+	tmdbSeason    int
+	hasTMDBSeason bool
+}
+
+func (e MappedEntry) withSeasonPreference(preferTMDB bool) MappedEntry {
+	if preferTMDB {
+		switch {
+		case e.hasTMDBSeason:
+			e.Season, e.HasSeason = e.tmdbSeason, true
+		case e.hasTVDBSeason:
+			e.Season, e.HasSeason = e.tvdbSeason, true
+		}
+		return e
+	}
+	switch {
+	case e.hasTVDBSeason:
+		e.Season, e.HasSeason = e.tvdbSeason, true
+	case e.hasTMDBSeason:
+		e.Season, e.HasSeason = e.tmdbSeason, true
+	}
+	return e
 }
 
 // MappingResult holds the ordered anime entries resolved for one Silo item.
@@ -72,18 +175,29 @@ func (r MappingResult) AniListIDs() []int {
 	return ids
 }
 
-// SeasonMap returns a lookup from AniList ID to its known TVDB season number
-// (only for entries where TVDB season > 0).
+// SeasonMap returns a lookup from AniList ID to its known season number
+// (only for entries where Season > 0).
 func (r MappingResult) SeasonMap() map[int]int {
 	seasons := make(map[int]int, len(r.Entries))
 	for _, e := range r.Entries {
-		if e.AniListID > 0 && e.HasSeason && e.TVDBSeason > 0 {
+		if e.AniListID > 0 && e.HasSeason && e.Season > 0 {
 			if _, exists := seasons[e.AniListID]; !exists {
-				seasons[e.AniListID] = e.TVDBSeason
+				seasons[e.AniListID] = e.Season
 			}
 		}
 	}
 	return seasons
+}
+
+// MALIDForSeason returns the first positive MAL ID mapped to the requested
+// season number, or 0 if none matches.
+func (r MappingResult) MALIDForSeason(season int) int {
+	for _, e := range r.Entries {
+		if e.MALID > 0 && e.HasSeason && e.Season == season {
+			return e.MALID
+		}
+	}
+	return 0
 }
 
 type mappingIndex struct {
@@ -168,12 +282,11 @@ func WithMappingClock(fn func() time.Time) MapperOption {
 
 // NewIDMapper constructs a lazy-loading IDMapper.
 func NewIDMapper(opts ...MapperOption) *IDMapper {
-	cachePath := defaultMappingCachePath()
 	m := &IDMapper{
 		sourceURL:  DefaultMappingURL,
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		httpClient: newConfinedHTTPClient(30 * time.Second),
 		userAgent:  "silo-plugin-metadata-anime",
-		cachePath:  cachePath,
+		cachePath:  defaultMappingCachePath(),
 		minEntries: mappingMinEntries,
 		now:        time.Now,
 	}
@@ -186,9 +299,11 @@ func NewIDMapper(opts ...MapperOption) *IDMapper {
 func defaultMappingCachePath() string {
 	dir, err := os.UserCacheDir()
 	if err != nil || strings.TrimSpace(dir) == "" {
-		dir = os.TempDir()
+		dir = filepath.Join(os.TempDir(), fmt.Sprintf("silo-plugin-metadata-anime-%d", os.Getuid()))
+	} else {
+		dir = filepath.Join(dir, "silo-plugin-metadata-anime")
 	}
-	return filepath.Join(dir, "silo-plugin-metadata-anime", "anime-list-mini.json")
+	return filepath.Join(dir, "anime-list-mini.json")
 }
 
 // Lookup resolves external IDs for a "movie" or "series" into ordered anime
@@ -207,14 +322,21 @@ func (m *IDMapper) Lookup(ctx context.Context, contentType string, externalIDs m
 	tmdb := normalizeNumericID(externalIDs["tmdb"])
 	imdb := normalizeIMDbID(externalIDs["imdb"])
 
-	switch normalizeContentType(contentType) {
-	case "movie":
+	switch parseContentKind(contentType) {
+	case contentKindMovie:
 		return lookupMovie(idx, tmdb, imdb), nil
-	case "series":
+	case contentKindSeries:
 		return lookupSeries(idx, tvdb, tmdb, imdb), nil
 	default:
 		return MappingResult{}, nil
 	}
+}
+
+func positiveIDSortKey(id int) int {
+	if id > 0 {
+		return id
+	}
+	return math.MaxInt
 }
 
 func lookupMovie(idx *mappingIndex, tmdb, imdb string) MappingResult {
@@ -224,7 +346,7 @@ func lookupMovie(idx *mappingIndex, tmdb, imdb string) MappingResult {
 	}
 	if len(raw) == 0 && imdb != "" {
 		for _, e := range idx.byIMDb[imdb] {
-			if isMovieLikeType(e.Type) {
+			if e.Type.isMovieLike() {
 				raw = append(raw, e)
 			}
 		}
@@ -235,26 +357,34 @@ func lookupMovie(idx *mappingIndex, tmdb, imdb string) MappingResult {
 
 	entries := dedupeEntries(raw)
 	sort.SliceStable(entries, func(i, j int) bool {
-		ri, rj := movieTypeRank(entries[i].Type), movieTypeRank(entries[j].Type)
+		ri, rj := entries[i].Type.movieRank(), entries[j].Type.movieRank()
 		if ri != rj {
 			return ri < rj
 		}
-		return entries[i].AniListID < entries[j].AniListID
+		ai, aj := positiveIDSortKey(entries[i].AniListID), positiveIDSortKey(entries[j].AniListID)
+		if ai != aj {
+			return ai < aj
+		}
+		return positiveIDSortKey(entries[i].MALID) < positiveIDSortKey(entries[j].MALID)
 	})
 	// A movie item corresponds to one film; keep the best matching entry.
 	return MappingResult{Entries: entries[:1]}
 }
 
 func lookupSeries(idx *mappingIndex, tvdb, tmdb, imdb string) MappingResult {
-	var raw []MappedEntry
+	var (
+		raw        []MappedEntry
+		preferTMDB bool
+	)
 	switch {
 	case tvdb != "" && len(idx.byTVDB[tvdb]) > 0:
 		raw = idx.byTVDB[tvdb]
 	case tmdb != "" && len(idx.byTMDBTV[tmdb]) > 0:
 		raw = idx.byTMDBTV[tmdb]
+		preferTMDB = true
 	case imdb != "" && len(idx.byIMDb[imdb]) > 0:
 		for _, e := range idx.byIMDb[imdb] {
-			if !strings.EqualFold(e.Type, "MOVIE") {
+			if !e.Type.isMovie() {
 				raw = append(raw, e)
 			}
 		}
@@ -263,15 +393,19 @@ func lookupSeries(idx *mappingIndex, tvdb, tmdb, imdb string) MappingResult {
 		return MappingResult{}
 	}
 
-	// Prefer main serialized entries (TV/ONA or explicit TVDB season > 0) over
-	// season-0 specials and spin-off movies sharing the same franchise TVDB ID.
+	resolved := make([]MappedEntry, len(raw))
+	for i, e := range raw {
+		resolved[i] = e.withSeasonPreference(preferTMDB)
+	}
+
+	// Prefer main serialized entries (TV/ONA or explicit season > 0) over
+	// season-0 specials and spin-off movies sharing the same franchise ID.
 	var main, fallback []MappedEntry
-	for _, e := range dedupeEntries(raw) {
-		isSpecialSeason := e.HasSeason && e.TVDBSeason == 0
-		isMovie := strings.EqualFold(e.Type, "MOVIE")
-		if !isMovie && !isSpecialSeason && (isSeriesMainType(e.Type) || (e.HasSeason && e.TVDBSeason > 0)) {
+	for _, e := range dedupeEntries(resolved) {
+		isSpecialSeason := e.HasSeason && e.Season == 0
+		if !e.Type.isMovie() && !isSpecialSeason && (e.Type.isSeriesMain() || (e.HasSeason && e.Season > 0)) {
 			main = append(main, e)
-		} else if !isMovie {
+		} else if !e.Type.isMovie() {
 			fallback = append(fallback, e)
 		}
 	}
@@ -290,11 +424,15 @@ func lookupSeries(idx *mappingIndex, tvdb, tmdb, imdb string) MappingResult {
 		if si != sj {
 			return si < sj
 		}
-		ti, tj := seriesTypeRank(chosen[i].Type), seriesTypeRank(chosen[j].Type)
+		ti, tj := chosen[i].Type.seriesRank(), chosen[j].Type.seriesRank()
 		if ti != tj {
 			return ti < tj
 		}
-		return chosen[i].AniListID < chosen[j].AniListID
+		ai, aj := positiveIDSortKey(chosen[i].AniListID), positiveIDSortKey(chosen[j].AniListID)
+		if ai != aj {
+			return ai < aj
+		}
+		return positiveIDSortKey(chosen[i].MALID) < positiveIDSortKey(chosen[j].MALID)
 	})
 
 	if len(chosen) > maxSeriesEntries {
@@ -303,59 +441,11 @@ func lookupSeries(idx *mappingIndex, tvdb, tmdb, imdb string) MappingResult {
 	return MappingResult{Entries: chosen}
 }
 
-func isMovieLikeType(t string) bool {
-	switch strings.ToUpper(t) {
-	case "MOVIE", "OVA", "SPECIAL", "ONA":
-		return true
-	default:
-		return false
-	}
-}
-
-func isSeriesMainType(t string) bool {
-	switch strings.ToUpper(t) {
-	case "TV", "ONA":
-		return true
-	default:
-		return false
-	}
-}
-
-func movieTypeRank(t string) int {
-	switch strings.ToUpper(t) {
-	case "MOVIE":
-		return 0
-	case "OVA":
-		return 1
-	case "ONA":
-		return 2
-	case "SPECIAL":
-		return 3
-	default:
-		return 4
-	}
-}
-
-func seriesTypeRank(t string) int {
-	switch strings.ToUpper(t) {
-	case "TV":
-		return 0
-	case "ONA":
-		return 1
-	case "OVA":
-		return 2
-	case "SPECIAL":
-		return 3
-	default:
-		return 4
-	}
-}
-
 func seasonSortKey(e MappedEntry) int {
-	if e.HasSeason && e.TVDBSeason > 0 {
-		return e.TVDBSeason
+	if e.HasSeason && e.Season > 0 {
+		return e.Season
 	}
-	return 1_000_000
+	return math.MaxInt
 }
 
 func dedupeEntries(in []MappedEntry) []MappedEntry {
@@ -370,7 +460,7 @@ func dedupeEntries(in []MappedEntry) []MappedEntry {
 		if e.AniListID <= 0 && e.MALID <= 0 {
 			continue
 		}
-		k := key{anilist: e.AniListID, mal: e.MALID, season: e.TVDBSeason}
+		k := key{anilist: e.AniListID, mal: e.MALID, season: e.Season}
 		if _, dup := seen[k]; dup {
 			continue
 		}
@@ -380,46 +470,43 @@ func dedupeEntries(in []MappedEntry) []MappedEntry {
 	return out
 }
 
-func (m *IDMapper) ensureIndex(ctx context.Context) (*mappingIndex, error) {
+func (m *IDMapper) cachedSnapshot(now time.Time) (idx *mappingIndex, etag string, usable bool) {
 	m.mu.RLock()
-	idx := m.idx
+	idx = m.idx
+	etag = m.etag
 	loadedAt := m.loadedAt
 	lastAttempt := m.lastAttempt
 	m.mu.RUnlock()
 
-	now := m.now()
-	if idx != nil && now.Sub(loadedAt) < mappingRefreshInterval {
-		return idx, nil
+	if idx != nil && (now.Sub(loadedAt) < mappingRefreshInterval || now.Sub(lastAttempt) < mappingRetryBackoff) {
+		return idx, etag, true
 	}
-	if idx != nil && now.Sub(lastAttempt) < mappingRetryBackoff {
+	return idx, etag, false
+}
+
+func (m *IDMapper) ensureIndex(ctx context.Context) (*mappingIndex, error) {
+	if idx, _, ok := m.cachedSnapshot(m.now()); ok {
 		return idx, nil
 	}
 
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
 
-	// Re-check after acquiring refresh lock.
-	m.mu.RLock()
-	idx = m.idx
-	loadedAt = m.loadedAt
-	lastAttempt = m.lastAttempt
-	etag := m.etag
-	m.mu.RUnlock()
-
-	now = m.now()
-	if idx != nil && now.Sub(loadedAt) < mappingRefreshInterval {
-		return idx, nil
-	}
-	if idx != nil && now.Sub(lastAttempt) < mappingRetryBackoff {
+	now := m.now()
+	idx, etag, ok := m.cachedSnapshot(now)
+	if ok {
 		return idx, nil
 	}
 
-	// On cold start, load disk cache first if fresh enough, or as fallback if network fails.
+	// On cold start, load disk cache (plus persisted ETag) first if fresh enough,
+	// or keep it ready as fallback if remote fetch fails or returns 304.
 	if idx == nil && m.cachePath != "" {
-		if cachedIdx, modTime, ok := m.loadDiskCache(); ok {
+		if cachedIdx, cachedETag, modTime, loaded := m.loadDiskCache(); loaded {
 			idx = cachedIdx
+			etag = cachedETag
 			m.mu.Lock()
 			m.idx = cachedIdx
+			m.etag = cachedETag
 			m.loadedAt = modTime
 			m.mu.Unlock()
 			if now.Sub(modTime) < mappingRefreshInterval {
@@ -438,9 +525,13 @@ func (m *IDMapper) ensureIndex(ctx context.Context) (*mappingIndex, error) {
 			log.Printf("anime-metadata: mapping refresh failed (%v); keeping cached index (%d entries)", err, idx.entryCount)
 			return idx, nil
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, fmt.Errorf("%w: fetch anime ID mapping: %v", ErrUnavailable, err)
 	}
 	if notModified && idx != nil {
+		m.touchDiskCache(now)
 		m.mu.Lock()
 		m.loadedAt = now
 		m.mu.Unlock()
@@ -457,45 +548,81 @@ func (m *IDMapper) ensureIndex(ctx context.Context) (*mappingIndex, error) {
 	return idx, nil
 }
 
-func (m *IDMapper) loadDiskCache() (*mappingIndex, time.Time, bool) {
+func (m *IDMapper) etagPath() string {
+	if m.cachePath == "" {
+		return ""
+	}
+	return m.cachePath + ".etag"
+}
+
+func (m *IDMapper) loadDiskCache() (*mappingIndex, string, time.Time, bool) {
 	info, err := os.Stat(m.cachePath)
 	if err != nil || info.Size() == 0 || info.Size() > mappingMaxBytes {
-		return nil, time.Time{}, false
+		return nil, "", time.Time{}, false
 	}
 	data, err := os.ReadFile(m.cachePath)
 	if err != nil {
-		return nil, time.Time{}, false
+		return nil, "", time.Time{}, false
 	}
 	idx, err := parseFribbMapping(data, m.minEntries)
 	if err != nil {
-		return nil, time.Time{}, false
+		return nil, "", time.Time{}, false
 	}
-	return idx, info.ModTime(), true
+	var etag string
+	if rawETag, err := os.ReadFile(m.etagPath()); err == nil {
+		etag = strings.TrimSpace(string(rawETag))
+	}
+	return idx, etag, info.ModTime(), true
 }
 
-func (m *IDMapper) saveDiskCache(data []byte) {
+func (m *IDMapper) saveDiskCache(data []byte, etag string) {
 	if m.cachePath == "" {
 		return
 	}
 	dir := filepath.Dir(m.cachePath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	tmp, err := os.CreateTemp(dir, "anime-list-*.tmp")
-	if err != nil {
+	if err := writeFileAtomic(m.cachePath, data); err != nil {
 		return
+	}
+	if ep := m.etagPath(); ep != "" {
+		if etag != "" {
+			_ = writeFileAtomic(ep, []byte(etag))
+		} else {
+			_ = os.Remove(ep)
+		}
+	}
+}
+
+func (m *IDMapper) touchDiskCache(ts time.Time) {
+	if m.cachePath == "" {
+		return
+	}
+	_ = os.Chtimes(m.cachePath, ts, ts)
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".anime-cache-*.tmp")
+	if err != nil {
+		return err
 	}
 	tmpName := tmp.Name()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-		return
+		return err
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return
+		return err
 	}
-	_ = os.Rename(tmpName, m.cachePath)
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func (m *IDMapper) fetchRemote(ctx context.Context, etag string) (*mappingIndex, string, bool, error) {
@@ -535,8 +662,9 @@ func (m *IDMapper) fetchRemote(ctx context.Context, etag string) (*mappingIndex,
 	if err != nil {
 		return nil, "", false, err
 	}
-	m.saveDiskCache(data)
-	return idx, strings.TrimSpace(resp.Header.Get("ETag")), false, nil
+	newETag := strings.TrimSpace(resp.Header.Get("ETag"))
+	m.saveDiskCache(data, newETag)
+	return idx, newETag, false, nil
 }
 
 // fribbRecord mirrors the flexible JSON schema of Fribb/anime-lists
@@ -546,7 +674,6 @@ type fribbRecord struct {
 	Type         string          `json:"type"`
 	AniListID    int             `json:"anilist_id"`
 	MALID        int             `json:"mal_id"`
-	AniDBID      int             `json:"anidb_id"`
 	TVDBID       json.RawMessage `json:"tvdb_id"`
 	TheMovieDBID json.RawMessage `json:"themoviedb_id"`
 	IMDbID       json.RawMessage `json:"imdb_id"`
@@ -578,14 +705,19 @@ func parseFribbMapping(data []byte, minEntries int) (*mappingIndex, error) {
 			continue
 		}
 		entry := MappedEntry{
-			Type:      strings.ToUpper(strings.TrimSpace(rec.Type)),
+			Type:      parseAnimeMediaType(rec.Type),
 			AniListID: rec.AniListID,
 			MALID:     rec.MALID,
-			AniDBID:   rec.AniDBID,
 		}
-		if rec.Season != nil && rec.Season.TVDB != nil {
-			entry.TVDBSeason = *rec.Season.TVDB
-			entry.HasSeason = true
+		if rec.Season != nil {
+			if rec.Season.TVDB != nil {
+				entry.tvdbSeason = *rec.Season.TVDB
+				entry.hasTVDBSeason = true
+			}
+			if rec.Season.TMDB != nil {
+				entry.tmdbSeason = *rec.Season.TMDB
+				entry.hasTMDBSeason = true
+			}
 		}
 
 		for _, id := range parseFlexibleIDs(rec.TVDBID) {
@@ -612,7 +744,7 @@ func parseFribbMapping(data []byte, minEntries int) (*mappingIndex, error) {
 	return idx, nil
 }
 
-func parseTMDBField(raw json.RawMessage, entryType string) (tvIDs []string, movieIDs []string) {
+func parseTMDBField(raw json.RawMessage, entryType animeMediaType) (tvIDs []string, movieIDs []string) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
 		return nil, nil
@@ -643,7 +775,7 @@ func parseTMDBField(raw json.RawMessage, entryType string) (tvIDs []string, movi
 		if norm == "" {
 			continue
 		}
-		if strings.EqualFold(entryType, "MOVIE") {
+		if entryType.isMovie() {
 			movieIDs = append(movieIDs, norm)
 		} else {
 			tvIDs = append(tvIDs, norm)
@@ -706,15 +838,4 @@ func normalizeIMDbID(raw string) string {
 		}
 	}
 	return s
-}
-
-func normalizeContentType(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "movie", "film":
-		return "movie"
-	case "series", "show", "tv":
-		return "series"
-	default:
-		return ""
-	}
 }

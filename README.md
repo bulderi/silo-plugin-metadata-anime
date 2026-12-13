@@ -84,9 +84,13 @@ amd64, and FreeBSD arm64, and signed with GitHub build provenance attestations.
   through another plugin (such as MDBList), leave both MyAnimeList options off
   and let this plugin focus on AniList.
 - **Rate-limit friendly.** AniList lookups coalesce into batches of up to 50
-  IDs per GraphQL request, adapt automatically to AniList's `X-RateLimit-Limit`
-  header, pause cleanly on HTTP 429 (`Retry-After`) or `X-RateLimit-Remaining: 0`,
-  and cache results in memory for 30 minutes.
+  IDs per GraphQL request, stay paced below AniList's per-minute limit (`26/min`,
+  burst `2`, adapting automatically to `X-RateLimit-Limit`), await short
+  `X-RateLimit-Remaining: 0` resets (`≤ 15 s`) inline so Silo's bulk enrichment
+  pass keeps running without aborting for an hour, pause on HTTP/GraphQL 429
+  (`Retry-After`) or longer resets, and cache results in memory for 30 minutes.
+  HTTP clients reject cross-origin and scheme-downgrading redirects so requests
+  and optional MAL credentials never leave their configured upstream host.
 
 ---
 
@@ -102,6 +106,19 @@ amd64, and FreeBSD arm64, and signed with GitHub build provenance attestations.
   - `anilist` (`AniList`, scale 100, percent)
   - `myanimelist` (`MAL` / `MyAnimeList`, scale 10)
 
+### What it maps
+
+- **Unioned / merged per key:** `ratings.sources` (`anilist` and optional
+  `myanimelist`), `metadata.keywords` (ranked spoiler-free tags), `studios`
+  (animation studios across seasons), `title_aliases`, `people` (Japanese voice
+  actors and key staff on full refresh), `videos` (trailers on full refresh).
+- **Fill-empty fallbacks only:** `original_title`, `original_language`,
+  `overview`, `year`, `release_date` (movies), `first_air_date` / `last_air_date`
+  / `status` (series), `runtime` (movies), `genres`, `poster_path`.
+- **Never emitted:** `provider_id`, `provider_ids`, `title`, `countries` (which
+  Silo unions), and `backdrop_path` (AniList banners are exposed only as
+  `banner` in `GetImages`).
+
 ### Failure and gRPC status mapping
 
 An unknown or non-anime title returns an empty response with `OK`. Upstream
@@ -110,10 +127,11 @@ a miss from a retryable problem:
 
 | Failure | gRPC Status |
 |---|---|
-| Upstream rate limit hit (HTTP 429, GraphQL 429, or active pause) | `RESOURCE_EXHAUSTED` |
+| Upstream rate limit hit (HTTP/GraphQL 429, active pause, or limiter wait exceeding deadline) | `RESOURCE_EXHAUSTED` |
 | Configured MAL Client ID rejected (HTTP 401 or 403) | `UNAUTHENTICATED` |
-| Upstream unreachable, HTTP 5xx, or mapping fetch failure without cache | `UNAVAILABLE` |
+| Upstream unreachable, HTTP 5xx, blocked cross-origin redirect, or mapping fetch failure without cache | `UNAVAILABLE` |
 | Unusable or oversized upstream response | `INTERNAL` |
+| Caller context canceled or deadline exceeded | `CANCELED` / `DEADLINE_EXCEEDED` |
 
 ### Build and test
 

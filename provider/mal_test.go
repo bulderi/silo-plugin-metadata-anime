@@ -303,3 +303,79 @@ func TestMALClient429PauseAndReset(t *testing.T) {
 		t.Fatalf("hits after reset = %d, want 2", hits.Load())
 	}
 }
+
+func TestMALClientBlocksCrossOriginRedirectWithoutLeakingClientID(t *testing.T) {
+	t.Parallel()
+
+	var (
+		evilHits   atomic.Int32
+		leakedAuth atomic.Bool
+	)
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHits.Add(1)
+		if r.Header.Get("X-MAL-CLIENT-ID") != "" {
+			leakedAuth.Store(true)
+		}
+		_, _ = w.Write([]byte(`{"id":1,"title":"Evil"}`))
+	}))
+	defer evilSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evilSrv.URL+"/anime/1", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	// Uses default confined HTTP client (no custom client override).
+	client := NewMALClient(WithMALBaseURL(redirSrv.URL))
+	_, err := client.Fetch(context.Background(), 1, "super-secret-client-id")
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Fetch cross-origin redirect error = %v, want ErrUnavailable", err)
+	}
+	if evilHits.Load() != 0 || leakedAuth.Load() {
+		t.Fatalf("cross-origin redirect leaked request (hits=%d, auth=%v)", evilHits.Load(), leakedAuth.Load())
+	}
+}
+
+func TestMALClientCacheSeparatesOfficialAndJikanAndMapsLimiterOverflow(t *testing.T) {
+	t.Parallel()
+
+	jikanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"mal_id":1,"title":"From Jikan","score":7.5,"scored_by":100}}`))
+	}))
+	defer jikanSrv.Close()
+
+	malSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":1,"title":"From Official","mean":8.2,"num_scoring_users":200}`))
+	}))
+	defer malSrv.Close()
+
+	client := NewMALClient(
+		WithJikanBaseURL(jikanSrv.URL),
+		WithMALBaseURL(malSrv.URL),
+		WithMALHTTPClient(jikanSrv.Client()),
+	)
+
+	j, err := client.Fetch(context.Background(), 1, "")
+	if err != nil || j == nil || j.Title != "From Jikan" {
+		t.Fatalf("Jikan Fetch = (%+v, %v)", j, err)
+	}
+	// Switching to official client ID for the same MAL ID must not return the Jikan cache entry.
+	o, err := client.Fetch(context.Background(), 1, "official-key")
+	if err != nil || o == nil || o.Title != "From Official" {
+		t.Fatalf("Official Fetch = (%+v, %v), want distinct cache entry from Jikan", o, err)
+	}
+
+	// Exhaust burst (2) on official limiter, then call with a deadline shorter than 1.05s:
+	// rate.Limiter rejects immediately -> must map to ErrRateLimited, not raw limiter error.
+	if _, err := client.Fetch(context.Background(), 2, "official-key"); err != nil {
+		t.Fatalf("second official Fetch error = %v", err)
+	}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err = client.Fetch(shortCtx, 3, "official-key")
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("limiter deadline overflow error = %v, want ErrRateLimited", err)
+	}
+}
