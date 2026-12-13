@@ -82,7 +82,8 @@ jobs:
 
   checks:
     needs: guard
-    uses: ./.github/workflows/ci.yml
+    # actionlint 1.7.12 requires ./ syntax for local reusable workflows.
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
     with:
       skip-build-all: true
     permissions:
@@ -112,18 +113,26 @@ jobs:
           check-latest: true
           cache: false
 
-      - name: Build every platform
-        run: make build-all
-
-      - name: Write checksums
+      - name: Build every platform twice and verify reproducibility
         id: checksums
         run: |
           set -euo pipefail
+          export LC_ALL=C
+          GOCACHE="$RUNNER_TEMP/gocache-pass1" make build-all
           (
             cd dist
-            export LC_ALL=C
+            sha256sum plugin-* > "$RUNNER_TEMP/checksums-pass1.txt"
+          )
+          make clean
+          GOCACHE="$RUNNER_TEMP/gocache-pass2" make build-all
+          (
+            cd dist
             sha256sum plugin-* > checksums.txt
           )
+          if ! diff -u "$RUNNER_TEMP/checksums-pass1.txt" dist/checksums.txt; then
+            echo "::error::Non-reproducible release build: pass 1 and pass 2 checksums differ."
+            exit 1
+          fi
           checksums_b64="$(base64 -w0 < dist/checksums.txt)"
           printf 'checksums=%s\n' "$checksums_b64" >> "$GITHUB_OUTPUT"
 
@@ -330,6 +339,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
+          persist-credentials: false
 
       - name: Publish the released index on main
         env:
@@ -354,4 +364,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "chore: publish install index for ${TAG}"
-          git push origin HEAD:main
+          auth_header="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_header}" \
+            git push origin HEAD:main
