@@ -502,7 +502,7 @@ func (c *AniListClient) waitCooldown(ctx context.Context) error {
 	c.mu.Unlock()
 	if wait := until.Sub(c.now()); wait > 0 {
 		if err := c.sleep(ctx, wait); err != nil {
-			return fmt.Errorf("%w: AniList cooldown wait: %v", ErrRateLimited, err)
+			return fmt.Errorf("%w: AniList cooldown wait: %s", ErrRateLimited, err.Error())
 		}
 	}
 	return nil
@@ -523,7 +523,7 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 		return nil, err
 	}
 	if err := c.limiter.Wait(ctx); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrRateLimited, err)
+		return nil, fmt.Errorf("%w: %s", ErrRateLimited, err.Error())
 	}
 	// Re-check pause and cooldown after waking from limiter.Wait so queued
 	// batches never fire into an active 429 pause or reset window.
@@ -553,7 +553,7 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: %s", ErrUnavailable, err.Error())
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -574,7 +574,7 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, anilistMaxBodyBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("%w: read AniList body: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: read AniList body: %s", ErrUnavailable, err.Error())
 	}
 	if len(body) > anilistMaxBodyBytes {
 		return nil, fmt.Errorf("%w: AniList response too large", ErrUnusableAnswer)
@@ -592,7 +592,7 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 		} `json:"errors"`
 	}
 	if err := json.Unmarshal(body, &decoded); err != nil {
-		return nil, fmt.Errorf("%w: decode AniList JSON: %v", ErrUnusableAnswer, err)
+		return nil, fmt.Errorf("%w: decode AniList JSON: %w", ErrUnusableAnswer, err)
 	}
 	if len(decoded.Errors) > 0 {
 		for _, e := range decoded.Errors {

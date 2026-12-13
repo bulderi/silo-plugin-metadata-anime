@@ -11,6 +11,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"math"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -87,7 +88,7 @@ func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesR
 			Url:  img.URL,
 		}
 		if img.SeasonNumber != nil {
-			n := int32(*img.SeasonNumber)
+			n := clampInt32(*img.SeasonNumber)
 			rec.SeasonNumber = &n
 		}
 		records = append(records, rec)
@@ -257,7 +258,7 @@ func metadataItemFromResult(result *provider.Result, itemType string) (*pluginv1
 			Name:      p.Name,
 			Kind:      p.Kind,
 			Character: p.Character,
-			SortOrder: int32(p.SortOrder),
+			SortOrder: clampInt32(p.SortOrder),
 			PhotoPath: p.PhotoURL,
 		})
 	}
@@ -280,11 +281,11 @@ func metadataItemFromResult(result *provider.Result, itemType string) (*pluginv1
 		TitleAliases:     aliases,
 		Overview:         result.Overview,
 		OverviewLanguage: result.OverviewLanguage,
-		Year:             int32(result.Year),
+		Year:             clampInt32(result.Year),
 		ReleaseDate:      result.ReleaseDate,
 		FirstAirDate:     result.FirstAirDate,
 		LastAirDate:      result.LastAirDate,
-		Runtime:          int32(result.Runtime),
+		Runtime:          clampInt32(result.Runtime),
 		OriginalLanguage: result.OriginalLanguage,
 		Genres:           result.Genres,
 		Studios:          result.Studios,
@@ -342,4 +343,14 @@ func stringMapFromStruct(value *structpb.Struct) map[string]string {
 		result[key] = text
 	}
 	return result
+}
+
+func clampInt32(n int) int32 {
+	if n > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if n < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(n)
 }

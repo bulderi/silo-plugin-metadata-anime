@@ -91,7 +91,7 @@ func (m *IDMapper) ensureIndex(ctx context.Context) (*mappingIndex, error) {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		return nil, fmt.Errorf("%w: fetch anime ID mapping: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: fetch anime ID mapping: %s", ErrUnavailable, err.Error())
 	}
 	if notModified && idx != nil {
 		m.touchDiskCache(now)

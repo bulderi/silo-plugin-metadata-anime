@@ -188,7 +188,7 @@ func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, false, ctxErr
 		}
-		return nil, false, fmt.Errorf("%w: %v", ErrRateLimited, err)
+		return nil, false, fmt.Errorf("%w: %s", ErrRateLimited, err.Error())
 	}
 	// Re-check pause after waking from limiter.Wait so queued requests never
 	// hit an upstream that just returned HTTP 429.
@@ -211,7 +211,7 @@ func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, false, ctxErr
 		}
-		return nil, false, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return nil, false, fmt.Errorf("%w: %s", ErrUnavailable, err.Error())
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -235,7 +235,7 @@ func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, false, ctxErr
 		}
-		return nil, false, fmt.Errorf("%w: read %s body: %v", ErrUnavailable, label, err)
+		return nil, false, fmt.Errorf("%w: read %s body: %s", ErrUnavailable, label, err.Error())
 	}
 	if len(body) > malMaxBodyBytes {
 		return nil, false, fmt.Errorf("%w: %s response too large", ErrUnusableAnswer, label)
@@ -274,7 +274,7 @@ func (c *MALClient) fetchOfficial(ctx context.Context, malID int, clientID strin
 		Studios         []malNamedItem `json:"studios"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("%w: decode MAL JSON: %v", ErrUnusableAnswer, err)
+		return nil, fmt.Errorf("%w: decode MAL JSON: %w", ErrUnusableAnswer, err)
 	}
 
 	out := &MALMedia{
@@ -339,7 +339,7 @@ func (c *MALClient) fetchJikan(ctx context.Context, malID int) (*MALMedia, error
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return nil, fmt.Errorf("%w: decode Jikan JSON: %v", ErrUnusableAnswer, err)
+		return nil, fmt.Errorf("%w: decode Jikan JSON: %w", ErrUnusableAnswer, err)
 	}
 	d := envelope.Data
 	if d.MalID == 0 {

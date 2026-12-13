@@ -12,7 +12,6 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -64,7 +63,13 @@ func Generate(opts Options) ([]byte, error) {
 	if want := "v" + manifest.GetVersion(); opts.Tag != want {
 		return nil, fmt.Errorf("tag %q does not match manifest version %q", opts.Tag, manifest.GetVersion())
 	}
-	checksumsFile, err := os.Open(filepath.Join(opts.DistDir, "checksums.txt"))
+	root, err := os.OpenRoot(opts.DistDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	checksumsFile, err := root.Open("checksums.txt")
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +91,7 @@ func Generate(opts Options) ([]byte, error) {
 		if !ok {
 			return nil, fmt.Errorf("checksums.txt has no entry for %s", name)
 		}
-		got, err := fileSHA256(filepath.Join(opts.DistDir, name))
+		got, err := fileSHA256(root, name)
 		if err != nil {
 			return nil, err
 		}
@@ -98,7 +103,7 @@ func Generate(opts Options) ([]byte, error) {
 	if len(binaries) == 0 {
 		return nil, fmt.Errorf("manifest declares no supported platforms")
 	}
-	if _, err := os.Stat(filepath.Join(opts.DistDir, bundleName)); err != nil {
+	if _, err := root.Stat(bundleName); err != nil {
 		return nil, fmt.Errorf("signature bundle: %w", err)
 	}
 
@@ -141,8 +146,8 @@ func parseChecksums(r io.Reader) (map[string]string, error) {
 	return checksums, scanner.Err()
 }
 
-func fileSHA256(path string) (string, error) {
-	file, err := os.Open(path)
+func fileSHA256(root *os.Root, name string) (string, error) {
+	file, err := root.Open(name)
 	if err != nil {
 		return "", err
 	}
