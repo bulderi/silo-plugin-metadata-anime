@@ -1,0 +1,226 @@
+{
+  "plugins": [
+    {
+      "manifest": {
+        "plugin_id": "bulderi.anime-metadata",
+        "version": "0.1.0",
+        "silo_api_version": "v1",
+        "supported_platforms": [
+          {
+            "os": "darwin",
+            "arch": "arm64"
+          },
+          {
+            "os": "freebsd",
+            "arch": "amd64"
+          },
+          {
+            "os": "freebsd",
+            "arch": "arm64"
+          },
+          {
+            "os": "linux",
+            "arch": "amd64"
+          },
+          {
+            "os": "linux",
+            "arch": "arm64"
+          }
+        ],
+        "capabilities": [
+          {
+            "type": "metadata_provider.v1",
+            "id": "anime",
+            "display_name": "Anime Metadata",
+            "description": "AniList and optional MyAnimeList ratings, ranked spoiler-free tags, animation studios, title aliases, trailers, and artwork for anime series and movies. Enrichment only — preserves TVDB/TMDB structure.",
+            "metadata": {
+              "bulk_lookup_limit": 50,
+              "default_priority": {
+                "movie": 9,
+                "season": 9,
+                "series": 9
+              },
+              "lookup_images": true,
+              "lookup_provider_ids": [
+                "tvdb",
+                "tmdb",
+                "imdb"
+              ],
+              "rating_sources": [
+                {
+                  "id": "anilist",
+                  "label": "AniList",
+                  "name": "AniList",
+                  "percent": true,
+                  "scale": 100
+                },
+                {
+                  "id": "myanimelist",
+                  "label": "MyAnimeList",
+                  "name": "MAL",
+                  "scale": 10
+                }
+              ]
+            }
+          }
+        ],
+        "global_config_schema": [
+          {
+            "key": "sources",
+            "title": "Metadata sources",
+            "description": "Choose which anime databases to query. AniList requires no API key and batches up to 50 titles per request. Non-anime titles are skipped locally with zero network calls.",
+            "json_schema": "{\"type\":\"object\",\"properties\":{\"anilist\":{\"type\":\"boolean\"},\"mal_jikan\":{\"type\":\"boolean\"},\"mal_client_id\":{\"type\":\"string\"}},\"additionalProperties\":false}",
+            "admin_form": {
+              "fields": [
+                {
+                  "key": "anilist",
+                  "label": "AniList (GraphQL)",
+                  "description": "Public AniList GraphQL API (no key required). Provides AniList ratings, ranked tags, animation studios, Romaji titles, trailers, and cover/banner artwork in 50-item batches.",
+                  "control": 5,
+                  "default_value": true
+                },
+                {
+                  "key": "mal_jikan",
+                  "label": "MyAnimeList via Jikan v4",
+                  "description": "Public unofficial MyAnimeList API (no key required, 1 request per anime). Useful for MyAnimeList ratings if you do not already fetch them through MDBList.",
+                  "control": 5,
+                  "default_value": false
+                },
+                {
+                  "key": "mal_client_id",
+                  "label": "MyAnimeList API v2 Client ID (optional)",
+                  "description": "Optional official MAL application Client ID. When provided, official MAL API v2 is used instead of Jikan for MyAnimeList lookups.",
+                  "control": 3,
+                  "secret": true
+                }
+              ],
+              "submit_label": "Save sources"
+            }
+          },
+          {
+            "key": "enrichment",
+            "title": "Enrichment options",
+            "description": "Control which anime metadata fields are contributed and how multi-season TVDB series aggregate AniList ratings.",
+            "json_schema": "{\"type\":\"object\",\"properties\":{\"include_tags\":{\"type\":\"boolean\"},\"min_tag_rank\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"hide_spoiler_tags\":{\"type\":\"boolean\"},\"max_tags\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":50},\"include_studios\":{\"type\":\"boolean\"},\"include_artwork\":{\"type\":\"boolean\"},\"include_people\":{\"type\":\"boolean\"},\"include_trailers\":{\"type\":\"boolean\"},\"multi_season_rating\":{\"type\":\"string\",\"enum\":[\"weighted\",\"first_season\"]}},\"additionalProperties\":false}",
+            "admin_form": {
+              "fields": [
+                {
+                  "key": "include_tags",
+                  "label": "Add ranked AniList tags as keywords",
+                  "description": "Adds top-ranked AniList tags (such as Isekai, Cyberpunk, Shounen) as Silo keywords to improve search and recommendations.",
+                  "control": 5,
+                  "default_value": true
+                },
+                {
+                  "key": "min_tag_rank",
+                  "label": "Minimum tag relevance (%)",
+                  "description": "Only keep AniList tags with a community relevance score at or above this percentage (0–100).",
+                  "control": 4,
+                  "default_value": 60
+                },
+                {
+                  "key": "hide_spoiler_tags",
+                  "label": "Hide spoiler tags",
+                  "description": "Exclude AniList tags marked as media or general spoilers.",
+                  "control": 5,
+                  "default_value": true
+                },
+                {
+                  "key": "max_tags",
+                  "label": "Maximum tags per title",
+                  "description": "Maximum number of highest-ranked tags to attach per title (0–50).",
+                  "control": 4,
+                  "default_value": 15
+                },
+                {
+                  "key": "include_studios",
+                  "label": "Add animation studios",
+                  "description": "Adds animation studios (for example MAPPA, ufotable, Studio Ghibli) across all matched seasons.",
+                  "control": 5,
+                  "default_value": true
+                },
+                {
+                  "key": "include_artwork",
+                  "label": "Offer AniList / MAL artwork",
+                  "description": "Provides cover art, banners, and per-season posters in Silo's image picker and fills empty artwork slots.",
+                  "control": 5,
+                  "default_value": true
+                },
+                {
+                  "key": "include_people",
+                  "label": "Include Japanese voice actors and key staff",
+                  "description": "Contributes main voice cast and director/creator/composer credits during full metadata refreshes.",
+                  "control": 5,
+                  "default_value": true
+                },
+                {
+                  "key": "include_trailers",
+                  "label": "Include trailers",
+                  "description": "Adds YouTube/Dailymotion trailers from AniList or MAL during full metadata refreshes.",
+                  "control": 5,
+                  "default_value": true
+                },
+                {
+                  "key": "multi_season_rating",
+                  "label": "Multi-season AniList rating",
+                  "description": "How to compute AniList's score when one TVDB series maps to multiple AniList seasons.",
+                  "control": 6,
+                  "default_value": "weighted",
+                  "options": [
+                    {
+                      "value": "weighted",
+                      "label": "Vote-weighted average across seasons"
+                    },
+                    {
+                      "value": "first_season",
+                      "label": "First season only"
+                    }
+                  ]
+                }
+              ],
+              "submit_label": "Save enrichment options"
+            }
+          }
+        ],
+        "presentation": {
+          "display_name": "Anime Metadata (AniList \u0026 MAL)",
+          "summary": "Enriches anime series and movies with AniList and optional MyAnimeList ratings, ranked tags, animation studios, Romaji titles, trailers, and artwork while keeping TVDB/TMDB structure untouched.",
+          "description_markdown": "Enrichment-only metadata provider for anime series and movies. It never identifies an item or alters TVDB/TMDB season and episode structure.\n\nUsing the daily Fribb/anime-lists ID map, it skips non-anime titles instantly with zero outbound API calls (safe to enable on large mixed Movie and TV libraries) and enriches matched anime with:\n\n- **AniList ratings** (with exact vote counts; vote-weighted across seasons or season 1 only) and optional **MyAnimeList ratings** (via Jikan v4 or your own MAL API v2 Client ID).\n- **Ranked anime tags** as keywords (spoiler-filtered and sorted by relevance, feeding Silo's search and recommendation embeddings).\n- **Animation studios** (such as MAPPA, ufotable, Kyoto Animation, Studio Ghibli) searchable in Silo and unioned across multi-season series.\n- **Romaji \u0026 native Japanese title aliases**, trailers, voice actors/key staff (on full refresh), and AniList cover art/banners (including per-season posters in Silo's season image picker).\n\nPlace **Anime Metadata** *below* your primary provider (TVDB or TMDB) in each anime or movie library's metadata provider chain.",
+          "setup_markdown": "Works out of the box with **no API key required** using AniList's public GraphQL API (batched up to 50 titles per request).\n\n1. Install the plugin and add **Anime Metadata** below TVDB or TMDB in your anime series and/or movie library's metadata provider chain.\n2. Under **Settings \u003e Library \u0026 Metadata \u003e Ratings**, enable **AniList** (and **MAL** if you turn on MyAnimeList below).\n3. Optionally enable **MyAnimeList via Jikan** (no key) or add an official **MAL Client ID** below, and tune tag filtering or multi-season rating mode.\n4. Run **Bulk Metadata Enrichment** under scheduled tasks (or wait for its hourly pass) to enrich existing titles.",
+          "homepage_url": "https://anilist.co",
+          "source_url": "https://github.com/bulderi/silo-plugin-metadata-anime",
+          "support_url": "https://github.com/bulderi/silo-plugin-metadata-anime/issues",
+          "changelog_url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases",
+          "publisher_name": "bulderi",
+          "publisher_url": "https://github.com/bulderi",
+          "license_spdx": "AGPL-3.0-only"
+        }
+      },
+      "repo_url": "https://github.com/bulderi/silo-plugin-metadata-anime",
+      "checksums_url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v0.1.0/checksums.txt",
+      "binaries": {
+        "darwin/arm64": {
+          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v0.1.0/plugin-darwin-arm64",
+          "checksum": "0578f402f9720f31ece9328a3db354da62c834883e418a1e7f392bde1b7f2528"
+        },
+        "freebsd/amd64": {
+          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v0.1.0/plugin-freebsd-amd64",
+          "checksum": "170ebeb8dd4fe3b4394b0fb8024dc61f098b8f4f6f97762bb5387a024953247b"
+        },
+        "freebsd/arm64": {
+          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v0.1.0/plugin-freebsd-arm64",
+          "checksum": "213f1f427ba24f7e148cb4564ea8ad8b6ed91ca32a119bf28e2d8873e4ee0045"
+        },
+        "linux/amd64": {
+          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v0.1.0/plugin-linux-amd64",
+          "checksum": "9efe627bdf5503c37f3b1d20856cfa2ca16e293749c1f4578f98596e1b839ffe"
+        },
+        "linux/arm64": {
+          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v0.1.0/plugin-linux-arm64",
+          "checksum": "66b7bc3522270c99ac19fc12aca75159a6b5736cfb8d7582601aaab9b60262ab"
+        }
+      },
+      "bundle_url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v0.1.0/plugin.sigstore.json"
+    }
+  ]
+}
