@@ -27,10 +27,14 @@ const (
 	anilistMaxCacheSize = 2000
 	anilistMaxBodyBytes = 8 << 20
 	anilistBatchBudget  = 45 * time.Second
-	// Start safely paced for AniList's 30 req/min limit (28 req/min, burst 4);
-	// adapts automatically if X-RateLimit-Limit reports a higher or lower cap.
-	anilistDefaultPerMin = 28
+	// Start safely paced for AniList's 30 req/min limit (26 req/min, burst 2, so
+	// at most ~28 requests can ever land inside a 60s window); adapts
+	// automatically if X-RateLimit-Limit reports a higher or lower cap.
+	anilistDefaultPerMin = 26
+	anilistDefaultBurst  = 2
 	anilistDefaultPause  = 60 * time.Second
+	anilistSoftCooldown  = 8 * time.Second
+	anilistMaxInlineWait = 15 * time.Second
 )
 
 const anilistBatchQuery = `
@@ -258,15 +262,17 @@ type AniListClient struct {
 	userAgent   string
 	batchWindow time.Duration
 	now         func() time.Time
+	sleep       func(context.Context, time.Duration) error
 
 	limiter *rate.Limiter
 
-	mu          sync.Mutex
-	knownLimit  int
-	pausedUntil time.Time
-	pauseLogged bool
-	queue       *anilistBatch
-	cache       map[int]cachedAniList
+	mu            sync.Mutex
+	knownLimit    int
+	pausedUntil   time.Time
+	cooldownUntil time.Time
+	pauseLogged   bool
+	queue         *anilistBatch
+	cache         map[int]cachedAniList
 }
 
 // AniListOption configures an AniListClient.
@@ -317,6 +323,29 @@ func WithAniListClock(fn func() time.Time) AniListOption {
 	}
 }
 
+// WithAniListSleep overrides the inline cooldown sleeper (for tests).
+func WithAniListSleep(fn func(context.Context, time.Duration) error) AniListOption {
+	return func(c *AniListClient) {
+		if fn != nil {
+			c.sleep = fn
+		}
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // NewAniListClient creates a new batched AniList GraphQL client.
 func NewAniListClient(opts ...AniListOption) *AniListClient {
 	c := &AniListClient{
@@ -325,7 +354,8 @@ func NewAniListClient(opts ...AniListOption) *AniListClient {
 		userAgent:   "silo-plugin-metadata-anime",
 		batchWindow: anilistBatchWindow,
 		now:         time.Now,
-		limiter:     rate.NewLimiter(rate.Every(time.Minute/anilistDefaultPerMin), 4),
+		sleep:       sleepContext,
+		limiter:     rate.NewLimiter(rate.Every(time.Minute/anilistDefaultPerMin), anilistDefaultBurst),
 		knownLimit:  anilistDefaultPerMin,
 		cache:       make(map[int]cachedAniList, 256),
 	}
@@ -506,7 +536,31 @@ func (c *AniListClient) putCache(requested []int, found map[int]*AniListMedia) {
 	}
 }
 
+func (c *AniListClient) setCooldownUntil(until time.Time) {
+	c.mu.Lock()
+	if until.After(c.cooldownUntil) {
+		c.cooldownUntil = until
+	}
+	c.mu.Unlock()
+}
+
+func (c *AniListClient) waitCooldown(ctx context.Context) error {
+	c.mu.Lock()
+	until := c.cooldownUntil
+	c.mu.Unlock()
+	if wait := until.Sub(c.now()); wait > 0 {
+		return c.sleep(ctx, wait)
+	}
+	return nil
+}
+
 func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*AniListMedia, error) {
+	if err := c.checkPaused(); err != nil {
+		return nil, err
+	}
+	if err := c.waitCooldown(ctx); err != nil {
+		return nil, err
+	}
 	if err := c.checkPaused(); err != nil {
 		return nil, err
 	}
@@ -601,7 +655,7 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 func (c *AniListClient) observeRateLimitCap(h http.Header) {
 	if raw := strings.TrimSpace(h.Get("X-RateLimit-Limit")); raw != "" {
 		if lim, err := strconv.Atoi(raw); err == nil && lim >= 5 && lim <= 300 {
-			safe := max(lim-2, 4)
+			safe := max(lim-4, 4)
 			c.mu.Lock()
 			if safe != c.knownLimit {
 				c.knownLimit = safe
@@ -613,21 +667,28 @@ func (c *AniListClient) observeRateLimitCap(h http.Header) {
 }
 
 // observeRateHeaders adapts the client-side limiter when AniList changes its
-// advertised per-minute quota (for example 30/min vs 90/min) and pauses cleanly
-// if remaining hits 0.
+// advertised per-minute quota (for example 30/min vs 90/min). When remaining
+// hits 0 on a 200 OK response, short resets are awaited inline so Silo's bulk
+// enrichment pass keeps flowing instead of aborting for an hour; longer resets
+// fall back to a hard pause.
 func (c *AniListClient) observeRateHeaders(h http.Header) {
 	c.observeRateLimitCap(h)
 	if raw := strings.TrimSpace(h.Get("X-RateLimit-Remaining")); raw == "0" {
+		now := c.now()
 		if resetRaw := strings.TrimSpace(h.Get("X-RateLimit-Reset")); resetRaw != "" {
 			if epoch, err := strconv.ParseInt(resetRaw, 10, 64); err == nil {
 				resetAt := time.Unix(epoch, 0)
-				if resetAt.After(c.now()) {
-					c.pauseUntil(resetAt, "X-RateLimit-Remaining: 0")
+				if wait := resetAt.Sub(now); wait > 0 {
+					if wait <= anilistMaxInlineWait {
+						c.setCooldownUntil(resetAt)
+					} else {
+						c.pauseUntil(resetAt, "X-RateLimit-Remaining: 0")
+					}
 					return
 				}
 			}
 		}
-		c.pauseUntil(c.now().Add(15*time.Second), "X-RateLimit-Remaining: 0")
+		c.setCooldownUntil(now.Add(anilistSoftCooldown))
 	}
 }
 

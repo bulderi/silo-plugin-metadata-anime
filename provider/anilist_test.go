@@ -174,10 +174,10 @@ func TestAniListClientAdaptiveRateLimitHeaders(t *testing.T) {
 	client.mu.Lock()
 	gotKnown := client.knownLimit
 	client.mu.Unlock()
-	if gotKnown != 88 {
-		t.Fatalf("knownLimit = %d, want 88 (90 - 2 safety margin)", gotKnown)
+	if gotKnown != 86 {
+		t.Fatalf("knownLimit = %d, want 86 (90 - 4 safety margin)", gotKnown)
 	}
-	wantRate := rate.Every(time.Minute / 88)
+	wantRate := rate.Every(time.Minute / 86)
 	if gotRate := client.limiter.Limit(); gotRate != wantRate {
 		t.Fatalf("limiter.Limit() = %v, want %v", gotRate, wantRate)
 	}
@@ -201,6 +201,89 @@ func TestAniListClientAdaptiveRateLimitHeaders(t *testing.T) {
 	}
 	if callCount.Load() != 2 {
 		t.Fatalf("server hits = %d, want 2 (paused call must not hit network)", callCount.Load())
+	}
+}
+
+func TestAniListClientInlineSoftCooldown(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu          sync.Mutex
+		currentTime = time.Unix(1797163200, 0).UTC()
+		remHdr      = "0"
+		resetHdr    = ""
+		slept       []time.Duration
+		callCount   atomic.Int32
+	)
+	now := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return currentTime
+	}
+	fakeSleep := func(_ context.Context, d time.Duration) error {
+		mu.Lock()
+		slept = append(slept, d)
+		currentTime = currentTime.Add(d)
+		mu.Unlock()
+		return nil
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount.Add(1)
+		mu.Lock()
+		w.Header().Set("X-RateLimit-Limit", "30")
+		w.Header().Set("X-RateLimit-Remaining", remHdr)
+		if resetHdr != "" {
+			w.Header().Set("X-RateLimit-Reset", resetHdr)
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"Page":{"media":[{"id":1,"averageScore":80},{"id":2,"averageScore":82},{"id":3,"averageScore":85}]}}}`))
+	}))
+	defer srv.Close()
+
+	client := NewAniListClient(
+		WithAniListEndpoint(srv.URL),
+		WithAniListHTTPClient(srv.Client()),
+		WithAniListBatchWindow(5*time.Millisecond),
+		WithAniListClock(now),
+		WithAniListSleep(fakeSleep),
+	)
+
+	// 1) X-RateLimit-Remaining: 0 without X-RateLimit-Reset sets an 8s inline cooldown.
+	if _, err := client.FetchMany(context.Background(), []int{1}); err != nil {
+		t.Fatalf("FetchMany(1) error = %v", err)
+	}
+
+	// Next request sleeps inline (8s) instead of returning ErrRateLimited, and receives a short 10s reset header.
+	mu.Lock()
+	resetHdr = "1797163218" // currentTime after 8s sleep (1797163208) + 10s
+	mu.Unlock()
+
+	res2, err := client.FetchMany(context.Background(), []int{2})
+	if err != nil || res2[2] == nil || res2[2].Score() != 82 {
+		t.Fatalf("FetchMany(2) = (%+v, %v), want inline cooldown and score 82", res2, err)
+	}
+
+	// 2) Short X-RateLimit-Reset (10s <= 15s) also waits inline without returning ErrRateLimited.
+	mu.Lock()
+	remHdr = "25"
+	resetHdr = ""
+	mu.Unlock()
+
+	res3, err := client.FetchMany(context.Background(), []int{3})
+	if err != nil || res3[3] == nil || res3[3].Score() != 85 {
+		t.Fatalf("FetchMany(3) = (%+v, %v), want inline reset wait and score 85", res3, err)
+	}
+	if callCount.Load() != 3 {
+		t.Fatalf("callCount = %d, want 3", callCount.Load())
+	}
+
+	mu.Lock()
+	gotSlept := append([]time.Duration(nil), slept...)
+	mu.Unlock()
+	if len(gotSlept) != 2 || gotSlept[0] != anilistSoftCooldown || gotSlept[1] != 10*time.Second {
+		t.Fatalf("slept durations = %v, want [%v, 10s]", gotSlept, anilistSoftCooldown)
 	}
 }
 
