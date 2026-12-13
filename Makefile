@@ -6,7 +6,7 @@ VERSION ?= $(shell jq -r '.version' manifest.json)
 LDFLAGS=-s -w -X main.version=$(VERSION)
 
 build:
-	go build -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY) .
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY) .
 
 test:
 	go test -race ./...

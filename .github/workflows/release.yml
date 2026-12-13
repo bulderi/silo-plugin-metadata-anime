@@ -1,65 +1,197 @@
 name: Release
 
 # Releases only from a tag pushed by hand, such as v0.1.0. The tag must match
-# the version in manifest.json exactly; there is no automatic version bump.
+# the version in manifest.json exactly and sit on main's first-parent history;
+# there is no automatic version bump.
 on:
   push:
     tags:
       - 'v*'
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: plugin-release
   cancel-in-progress: false
 
 jobs:
-  checks:
-    uses: ./.github/workflows/ci.yml
-
-  publish:
-    needs: checks
-    runs-on: ubuntu-latest
+  guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
-      contents: write
-      # Sign the binaries with a build provenance attestation.
-      id-token: write
-      attestations: write
-    env:
-      GOWORK: off
+      contents: read
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      version: ${{ steps.validate.outputs.version }}
+      notes: ${{ steps.validate.outputs.notes }}
+      platforms: ${{ steps.validate.outputs.platforms }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version-file: go.mod
+          persist-credentials: false
+          fetch-depth: 0
 
-      - name: Check the tag against manifest.json
+      - name: Validate tag, main ancestry, manifest, and changelog
+        id: validate
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          manifest_version="$(jq -r '.version' manifest.json)"
-          if [ "$version" != "$manifest_version" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match manifest.json version ${manifest_version}."
+          set -euo pipefail
+
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "Tag ${tag} is not valid semver (expected vX.Y.Z or vX.Y.Z-prerelease)." >&2
             exit 1
           fi
 
-      - name: Take the release notes from CHANGELOG.md
-        run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${tag#v}"
+          manifest_version="$(jq -r '.version // empty' manifest.json)"
+          if [ "$version" != "$manifest_version" ]; then
+            echo "Tag ${tag} does not match manifest.json version ${manifest_version}." >&2
+            exit 1
+          fi
+
+          if ! git rev-list --first-parent refs/remotes/origin/main | grep -Fxq "$GITHUB_SHA"; then
+            echo "Tag ${tag} (${GITHUB_SHA}) is not on origin/main first-parent history." >&2
+            exit 1
+          fi
+
           awk -v heading="## ${version} " \
             'index($0, heading) == 1 {found = 1; next} found && /^## / {exit} found {print}' \
             CHANGELOG.md > "$RUNNER_TEMP/notes.md"
           if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
-            echo "CHANGELOG.md has no section for ${version}."
+            echo "CHANGELOG.md has no section for ${version}." >&2
             exit 1
           fi
+
+          platforms="$(jq -er '
+            (.supported_platforms // []) as $p
+            | if ($p | length) == 0 then error("no supported_platforms") else . end
+            | [$p[] | "\(.os)/\(.arch)"]
+            | if (length != (unique | length)) then error("duplicate supported_platforms") else . end
+            | map(if test("^[a-z0-9]+/[a-z0-9]+$") then . else error("invalid platform: " + .) end)
+            | sort
+            | join(" ")
+          ' manifest.json)"
+
+          notes_b64="$(base64 -w0 < "$RUNNER_TEMP/notes.md")"
+          {
+            printf 'tag=%s\n' "$tag"
+            printf 'version=%s\n' "$version"
+            printf 'notes=%s\n' "$notes_b64"
+            printf 'platforms=%s\n' "$platforms"
+          } >> "$GITHUB_OUTPUT"
+
+  checks:
+    needs: guard
+    uses: ./.github/workflows/ci.yml
+    with:
+      skip-build-all: true
+    permissions:
+      contents: read
+
+  build:
+    needs:
+      - guard
+      - checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      checksums: ${{ steps.checksums.outputs.checksums }}
+    env:
+      GOWORK: off
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '>=1.27 <1.28'
+          check-latest: true
+          cache: false
 
       - name: Build every platform
         run: make build-all
 
       - name: Write checksums
-        run: (cd dist && sha256sum plugin-* > checksums.txt)
+        id: checksums
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            export LC_ALL=C
+            sha256sum plugin-* > checksums.txt
+          )
+          checksums_b64="$(base64 -w0 < dist/checksums.txt)"
+          printf 'checksums=%s\n' "$checksums_b64" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-binaries
+          path: dist/plugin-*
+          if-no-files-found: error
+          retention-days: 1
+
+  attest:
+    needs:
+      - guard
+      - build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Sign the binaries with a build provenance attestation.
+      id-token: write
+      attestations: write
+    outputs:
+      bundle: ${{ steps.export.outputs.bundle }}
+    steps:
+      - name: Validate checksums against manifest platforms
+        env:
+          CHECKSUMS_B64: ${{ needs.build.outputs.checksums }}
+          PLATFORMS: ${{ needs.guard.outputs.platforms }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$CHECKSUMS_B64" | base64 -d > "$RUNNER_TEMP/checksums.txt"
+          if [ ! -s "$RUNNER_TEMP/checksums.txt" ]; then
+            echo "checksums.txt is empty." >&2
+            exit 1
+          fi
+
+          IFS=' ' read -ra platform_list <<< "$PLATFORMS"
+          if [ "${#platform_list[@]}" -eq 0 ]; then
+            echo "Expected platform list is empty." >&2
+            exit 1
+          fi
+
+          expected=()
+          for p in "${platform_list[@]}"; do
+            if [[ ! "$p" =~ ^[a-z0-9]+/[a-z0-9]+$ ]]; then
+              echo "Invalid platform entry: ${p}" >&2
+              exit 1
+            fi
+            expected+=("plugin-${p/\//-}")
+          done
+          expected_sorted="$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)"
+
+          actual=()
+          while IFS= read -r line || [ -n "$line" ]; do
+            if [[ ! "$line" =~ ^[0-9a-f]{64}\ \ (plugin-[a-z0-9]+-[a-z0-9]+)$ ]]; then
+              echo "Invalid checksum line: ${line}" >&2
+              exit 1
+            fi
+            actual+=("${BASH_REMATCH[1]}")
+          done < "$RUNNER_TEMP/checksums.txt"
+          actual_sorted="$(printf '%s\n' "${actual[@]}" | LC_ALL=C sort)"
+
+          if [ "$actual_sorted" != "$expected_sorted" ]; then
+            echo "checksums.txt entries do not match manifest platforms." >&2
+            diff -u <(printf '%s\n' "$expected_sorted") <(printf '%s\n' "$actual_sorted") || true
+            exit 1
+          fi
 
       # Silo checks a third-party release's bundle against the catalog's
       # repo_url and the tag refs/tags/v<version>.
@@ -67,50 +199,153 @@ jobs:
         id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-checksums: dist/checksums.txt
+          subject-checksums: ${{ runner.temp }}/checksums.txt
 
-      - name: Add the signature bundle
+      - name: Export signature bundle
+        id: export
         env:
           BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
         run: |
+          set -euo pipefail
           jq -e '.mediaType' "$BUNDLE_PATH" >/dev/null
-          cp "$BUNDLE_PATH" dist/plugin.sigstore.json
+          bundle_b64="$(base64 -w0 < "$BUNDLE_PATH")"
+          if [ "${#bundle_b64}" -gt 400000 ]; then
+            echo "Sigstore bundle base64 size (${#bundle_b64}) exceeds 400000 bytes." >&2
+            exit 1
+          fi
+          printf 'bundle=%s\n' "$bundle_b64" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs:
+      - guard
+      - build
+      - attest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GOWORK: off
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '>=1.27 <1.28'
+          check-latest: true
+          cache: false
+
+      - name: Download release binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-binaries
+          path: dist
+
+      - name: Restore checksums, signature bundle, and release notes
+        env:
+          CHECKSUMS_B64: ${{ needs.build.outputs.checksums }}
+          BUNDLE_B64: ${{ needs.attest.outputs.bundle }}
+          NOTES_B64: ${{ needs.guard.outputs.notes }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$CHECKSUMS_B64" | base64 -d > dist/checksums.txt
+          printf '%s' "$BUNDLE_B64" | base64 -d > dist/plugin.sigstore.json
+          jq -e '.mediaType' dist/plugin.sigstore.json >/dev/null
+          printf '%s' "$NOTES_B64" | base64 -d > "$RUNNER_TEMP/notes.md"
+
+      - name: Verify downloaded binaries, checksums, and provenance attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORMS: ${{ needs.guard.outputs.platforms }}
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          set -euo pipefail
+          IFS=' ' read -ra platform_list <<< "$PLATFORMS"
+          expected=()
+          for p in "${platform_list[@]}"; do
+            expected+=("plugin-${p/\//-}")
+          done
+          expected_sorted="$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)"
+
+          if [ -n "$(find dist -mindepth 1 ! -type f)" ]; then
+            echo "Unexpected non-regular file in dist/." >&2
+            exit 1
+          fi
+          actual_dist="$(find dist -mindepth 1 -printf '%P\n' | LC_ALL=C sort)"
+          expected_dist="$(printf '%s\nchecksums.txt\nplugin.sigstore.json\n' "$expected_sorted" | LC_ALL=C sort)"
+          if [ "$actual_dist" != "$expected_dist" ]; then
+            echo "Downloaded dist/ contents do not match expected release files." >&2
+            diff -u <(printf '%s\n' "$expected_dist") <(printf '%s\n' "$actual_dist") || true
+            exit 1
+          fi
+
+          checksum_files="$(awk '{print $2}' dist/checksums.txt | LC_ALL=C sort)"
+          if [ "$checksum_files" != "$expected_sorted" ]; then
+            echo "checksums.txt entries do not match expected binaries." >&2
+            exit 1
+          fi
+
+          (cd dist && sha256sum --check --strict checksums.txt)
+
+          while IFS= read -r asset; do
+            gh attestation verify "dist/${asset}" \
+              --bundle dist/plugin.sigstore.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --cert-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${TAG}" \
+              --cert-oidc-issuer https://token.actions.githubusercontent.com \
+              --source-ref "refs/tags/${TAG}" \
+              --deny-self-hosted-runners
+          done < <(awk '{print $2}' dist/checksums.txt)
 
       - name: Write the install index
+        env:
+          TAG: ${{ needs.guard.outputs.tag }}
         run: |
-          go run ./cmd/genindex -repo "$GITHUB_REPOSITORY" -tag "$GITHUB_REF_NAME" \
+          go run ./cmd/genindex -repo "$GITHUB_REPOSITORY" -tag "$TAG" \
             -dist dist -out dist/index.json
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.guard.outputs.tag }}
+          VERSION: ${{ needs.guard.outputs.version }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/plugin-* dist/checksums.txt \
+          set -euo pipefail
+          gh release create "$TAG" dist/plugin-* dist/checksums.txt \
             dist/plugin.sigstore.json dist/index.json \
-            --verify-tag --title "Anime Metadata ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md"
+            --verify-tag --title "Anime Metadata ${VERSION}" --notes-file "$RUNNER_TEMP/notes.md"
 
   install-index:
-    needs: publish
-    runs-on: ubuntu-latest
+    needs:
+      - guard
+      - release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
 
       - name: Publish the released index on main
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.guard.outputs.tag }}
+          VERSION: ${{ needs.guard.outputs.version }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          set -euo pipefail
           current="$(jq -r '.version' manifest.json)"
-          if [ "$current" != "$version" ]; then
-            echo "::notice::main has moved to version ${current}; the ${GITHUB_REF_NAME} index stays on the release."
+          if [ "$current" != "$VERSION" ]; then
+            echo "::notice::main has moved to version ${current}; the ${TAG} index stays on the release."
             exit 0
           fi
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
             --pattern index.json --dir "$RUNNER_TEMP/index"
+          jq -e '.plugins | length == 1' "$RUNNER_TEMP/index/index.json" >/dev/null
           cp "$RUNNER_TEMP/index/index.json" index.json
           git add index.json
           if git diff --cached --quiet; then
@@ -118,5 +353,5 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "chore: publish install index for ${GITHUB_REF_NAME}"
+          git commit -m "chore: publish install index for ${TAG}"
           git push origin HEAD:main
