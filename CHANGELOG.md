@@ -3,6 +3,25 @@
 Notable changes to Anime Metadata (AniList & MAL) for Silo. Versions follow
 `version` in `manifest.json`, and each release is tagged `v<version>`.
 
+## 1.0.1 — 2026-12-13
+
+Bug-fix and CI hardening patch release.
+
+- Consolidated HTTPS URL validation into `provider.ValidHTTPSURL` and reused it
+  across `main` and `provider` image resolution.
+- Validated MyAnimeList Client ID header characters before pause-gate and
+  rate-limiter checks so invalid IDs return `ErrKeyRejected` immediately without
+  consuming rate-limit quota.
+- Switched secret redaction in MAL errors to a single-pass replacer covering
+  raw, query-escaped, and path-escaped variants longest-first so secrets cannot
+  leak encoded fragments or re-match inside `[REDACTED]`.
+- Restored `0o644` permissions on generated public `index.json` files in
+  `cmd/genindex`.
+- Fixed a `pipefail`/SIGPIPE bug in the release workflow `guard` job, enforced
+  strict stable SemVer 2.0.0 tag checks, aligned CI/release Go toolchains with
+  `go.mod` (`GOTOOLCHAIN=local`), guarded `Makefile` builds against missing or
+  `null` manifest versions, and switched workflow runners to `ubuntu-latest`.
+
 ## 1.0.0 — 2026-12-13
 
 First stable release.
