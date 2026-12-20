@@ -254,7 +254,7 @@ func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter
 		return nil, false, fmt.Errorf("%w: %s response too large", ErrUnusableAnswer, label)
 	}
 	if maintenancePage(body) {
-		return nil, false, ErrUnavailable
+		return nil, false, fmt.Errorf("%w: %s maintenance page", ErrUnavailable, label)
 	}
 	return body, false, nil
 }

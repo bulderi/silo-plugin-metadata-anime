@@ -106,14 +106,19 @@ func (c *Client) Config() Config {
 	return c.cfg
 }
 
+const (
+	fallbackReserveDivisor = 3  // Leave one third for MAL.
+	returnReserveDivisor   = 10 // Leave one tenth to return AniList data.
+)
+
 // Reserve part of the caller's remaining time for a fallback or for returning
 // an existing result. Only the local budget expiring counts as an outage.
-func fetchWithinBudget[T any](ctx context.Context, reserve int, fetch func(context.Context) (T, error)) (T, error) {
+func fetchWithinBudget[T any](ctx context.Context, reserve bool, reserveDivisor int, fetch func(context.Context) (T, error)) (T, error) {
 	deadline, ok := ctx.Deadline()
-	if !ok {
+	if !reserve || !ok {
 		return fetch(ctx)
 	}
-	sourceCtx, cancel := context.WithDeadlineCause(ctx, deadline.Add(-time.Until(deadline)/time.Duration(reserve)), ErrUnavailable)
+	sourceCtx, cancel := context.WithDeadlineCause(ctx, deadline.Add(-time.Until(deadline)/time.Duration(reserveDivisor)), ErrUnavailable)
 	defer cancel()
 	value, err := fetch(sourceCtx)
 	if errors.Is(err, context.DeadlineExceeded) && errors.Is(context.Cause(sourceCtx), ErrUnavailable) {
@@ -123,19 +128,13 @@ func fetchWithinBudget[T any](ctx context.Context, reserve int, fetch func(conte
 }
 
 func (c *Client) fetchAniList(ctx context.Context, ids []int, fallback bool) (map[int]*AniListMedia, error) {
-	if !fallback {
-		return c.anilist.FetchMany(ctx, ids)
-	}
-	return fetchWithinBudget(ctx, 3, func(ctx context.Context) (map[int]*AniListMedia, error) {
+	return fetchWithinBudget(ctx, fallback, fallbackReserveDivisor, func(ctx context.Context) (map[int]*AniListMedia, error) {
 		return c.anilist.FetchMany(ctx, ids)
 	})
 }
 
 func (c *Client) fetchMAL(ctx context.Context, id int, key string, haveData bool) (*MALMedia, error) {
-	if !haveData {
-		return c.mal.Fetch(ctx, id, key)
-	}
-	return fetchWithinBudget(ctx, 10, func(ctx context.Context) (*MALMedia, error) {
+	return fetchWithinBudget(ctx, haveData, returnReserveDivisor, func(ctx context.Context) (*MALMedia, error) {
 		return c.mal.Fetch(ctx, id, key)
 	})
 }

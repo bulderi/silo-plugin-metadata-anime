@@ -585,7 +585,7 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 	}
 
 	if maintenancePage(body) {
-		return nil, ErrUnavailable
+		return nil, fmt.Errorf("%w: AniList maintenance page", ErrUnavailable)
 	}
 	out, gqlErrs, err := decodeAniListBatchResponse(body)
 	if err != nil {

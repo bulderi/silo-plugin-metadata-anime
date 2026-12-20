@@ -450,7 +450,7 @@ func TestConfigFromEntries(t *testing.T) {
 
 	// Empty entries yield zero-setup defaults.
 	def := configFromEntries(nil)
-	if !def.EnableAniList || def.EnableJikan || def.MALClientID != "" || !def.IncludeTags || def.MinTagRank != 60 || !def.HideSpoilerTags || def.MaxTags != 15 || def.MultiSeasonRating != provider.MultiSeasonWeighted {
+	if def.PreferRetries || !def.EnableAniList || def.EnableJikan || def.MALClientID != "" || !def.IncludeTags || def.MinTagRank != 60 || !def.HideSpoilerTags || def.MaxTags != 15 || def.MultiSeasonRating != provider.MultiSeasonWeighted {
 		t.Fatalf("unexpected defaults: %+v", def)
 	}
 
@@ -461,9 +461,10 @@ func TestConfigFromEntries(t *testing.T) {
 		{
 			Key: "sources",
 			Value: mustStruct(t, map[string]any{
-				"anilist":       false,
-				"mal_jikan":     true,
-				"mal_client_id": "  client-123  ",
+				"anilist":        false,
+				"mal_jikan":      true,
+				"prefer_retries": true,
+				"mal_client_id":  "  client-123  ",
 			}),
 		},
 		{
@@ -483,6 +484,7 @@ func TestConfigFromEntries(t *testing.T) {
 	}
 	got := configFromEntries(entries)
 	want := provider.Config{
+		PreferRetries:     true,
 		EnableAniList:     false,
 		EnableJikan:       true,
 		MALClientID:       "client-123",

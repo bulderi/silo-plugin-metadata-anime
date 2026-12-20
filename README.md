@@ -131,8 +131,8 @@ amd64, and FreeBSD arm64, and signed with GitHub build provenance attestations.
 
 An unknown or non-anime title returns an empty response with `OK`. By default,
 a partial metadata response requires a rating, poster, overview, or a nonempty
-list such as aliases or studios. Basic fields like year, status and language
-alone preserve the retryable error. If both sources fail temporarily, rate
+list such as aliases or studios. If only basic fields such as year, status or
+language are available, the plugin returns the retryable error. If both sources fail temporarily, rate
 limits take priority over outages. Caller cancellation, rejected credentials
 and malformed responses still return errors.
 
@@ -149,6 +149,7 @@ a miss from a retryable problem:
 | Upstream rate limit hit (HTTP/GraphQL 429, active pause, or limiter wait exceeding deadline) | `RESOURCE_EXHAUSTED` |
 | Configured MAL Client ID rejected (HTTP 401 or 403) | `UNAUTHENTICATED` |
 | Upstream unreachable, HTTP 5xx or 408, public API 403, recognized HTML maintenance page, blocked cross-origin redirect, or mapping fetch failure without cache | `UNAVAILABLE` |
+| AniList GraphQL 5xx, 408, 403, or `Internal Server Error` without a status | `UNAVAILABLE` |
 | Unusable or oversized upstream response | `INTERNAL` |
 | Caller context canceled or deadline exceeded | `CANCELED` / `DEADLINE_EXCEEDED` |
 

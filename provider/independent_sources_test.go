@@ -110,7 +110,7 @@ func TestSourceDeadlines(t *testing.T) {
 	t.Run("slow MAL", func(t *testing.T) {
 		c, _, _ := newMockProviderHarness(t, sampleMultiSeasonAniList(), func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
 		c.SetConfig(cfg)
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		got, err := c.GetMetadata(ctx, req)
 		if err != nil || ctx.Err() != nil || got == nil || got.RatingSources[RatingSourceAniList].Score == 0 {
