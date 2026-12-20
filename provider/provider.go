@@ -126,6 +126,7 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 		return nil, nil
 	}
 
+	var primary *AniListMedia
 	var orderedAniList []*AniListMedia
 	if cfg.EnableAniList {
 		alIDs := mapping.AniListIDs()
@@ -134,6 +135,7 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 			if err != nil {
 				return nil, err
 			}
+			primary = fetched[mapping.Primary().AniListID]
 			for _, id := range alIDs {
 				if m := fetched[id]; m != nil {
 					orderedAniList = append(orderedAniList, m)
@@ -145,8 +147,8 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 	var malMedia *MALMedia
 	if cfg.UseMAL() {
 		malID := mapping.Primary().MALID
-		if malID <= 0 && len(orderedAniList) > 0 {
-			malID = orderedAniList[0].IDMal
+		if malID <= 0 && primary != nil {
+			malID = primary.IDMal
 		}
 		if malID > 0 {
 			fetched, err := c.mal.Fetch(ctx, malID, cfg.MALClientID)
@@ -161,7 +163,7 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 		return nil, nil
 	}
 
-	return buildResult(kind, orderedAniList, malMedia, cfg), nil
+	return buildResult(kind, primary, orderedAniList, malMedia, cfg), nil
 }
 
 // GetImages returns high-resolution AniList (and optional MAL) artwork for an
@@ -213,7 +215,7 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 				return nil, err
 			}
 			seasonByID := mapping.SeasonMap()
-			for idx, id := range alIDs {
+			for _, id := range alIDs {
 				m := fetched[id]
 				if m == nil {
 					continue
@@ -227,7 +229,7 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 					}
 					continue
 				}
-				if idx == 0 {
+				if id == mapping.Primary().AniListID {
 					if u := m.BestCoverURL(); u != "" {
 						addImage(Image{Kind: "poster", URL: u})
 					}

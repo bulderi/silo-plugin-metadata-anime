@@ -17,14 +17,12 @@ var (
 	multiNewlineR = regexp.MustCompile(`\n{3,}`)
 )
 
-func buildResult(kind contentKind, alMedia []*AniListMedia, malMedia *MALMedia, cfg Config) *Result {
+func buildResult(kind contentKind, primary *AniListMedia, alMedia []*AniListMedia, malMedia *MALMedia, cfg Config) *Result {
 	res := &Result{
 		RatingSources: make(map[string]RatingSource, 2),
 	}
 
-	if len(alMedia) > 0 {
-		primary := alMedia[0]
-
+	if primary != nil {
 		res.OriginalTitle = firstNonEmpty(primary.Title.Native, primary.Title.Romaji)
 		nativeLang := languageForCountry(normalizeCountryCode(primary.CountryOfOrigin))
 		res.OriginalLanguage = nativeLang
@@ -41,15 +39,26 @@ func buildResult(kind contentKind, alMedia []*AniListMedia, malMedia *MALMedia, 
 			}
 		} else {
 			res.FirstAirDate = earliestStartDate(alMedia)
+		}
+
+		res.Genres = cleanStringList(primary.Genres)
+
+		if cfg.IncludePeople {
+			res.People = collectAniListPeople(primary)
+		}
+		if cfg.IncludeArtwork {
+			res.PosterURL = ValidHTTPSURL(primary.BestCoverURL())
+		}
+	}
+
+	if len(alMedia) > 0 {
+		if kind == contentKindSeries {
 			res.ShowStatus = aggregateSeriesStatus(alMedia)
 			if res.ShowStatus == "Ended" {
 				res.LastAirDate = latestEndDate(alMedia)
 			}
 		}
-
-		res.Genres = cleanStringList(primary.Genres)
-
-		if score, votes := aggregateAniListRating(alMedia, cfg.MultiSeasonRating); score > 0 {
+		if score, votes := aggregateAniListRating(primary, alMedia, cfg.MultiSeasonRating); score > 0 {
 			res.RatingSources[RatingSourceAniList] = RatingSource{
 				Score: score,
 				Votes: votes,
@@ -61,14 +70,8 @@ func buildResult(kind contentKind, alMedia []*AniListMedia, malMedia *MALMedia, 
 		if cfg.IncludeTags && cfg.MaxTags > 0 {
 			res.Keywords = collectAniListTags(alMedia, cfg.MinTagRank, cfg.HideSpoilerTags, cfg.MaxTags)
 		}
-		if cfg.IncludePeople {
-			res.People = collectAniListPeople(primary)
-		}
 		if cfg.IncludeTrailers {
 			res.Videos = collectAniListVideos(alMedia)
-		}
-		if cfg.IncludeArtwork {
-			res.PosterURL = ValidHTTPSURL(primary.BestCoverURL())
 		}
 	}
 
@@ -150,11 +153,14 @@ func buildResult(kind contentKind, alMedia []*AniListMedia, malMedia *MALMedia, 
 // stats.scoreDistribution, weighting uses only those vote counts so popularity
 // numbers (a different scale) are never mixed with votes. When no season has
 // vote counts, it falls back to Popularity (or equal weights).
-func aggregateAniListRating(entries []*AniListMedia, mode string) (float64, int64) {
+func aggregateAniListRating(primary *AniListMedia, entries []*AniListMedia, mode string) (float64, int64) {
 	if len(entries) == 0 {
 		return 0, 0
 	}
-	if mode == MultiSeasonFirstSeason || len(entries) == 1 {
+	if mode == MultiSeasonFirstSeason {
+		return primary.Score(), primary.VoteCount()
+	}
+	if len(entries) == 1 {
 		return entries[0].Score(), entries[0].VoteCount()
 	}
 

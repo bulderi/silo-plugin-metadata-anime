@@ -14,10 +14,15 @@ import (
 
 func newMockProviderHarness(t *testing.T, anilistByID map[int]map[string]any, malHandler http.HandlerFunc) (*Client, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
+	return newMockProviderWithMapping(t, testFribbJSON, anilistByID, malHandler)
+}
+
+func newMockProviderWithMapping(t *testing.T, mapping string, anilistByID map[int]map[string]any, malHandler http.HandlerFunc) (*Client, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
 
 	mappingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(testFribbJSON))
+		_, _ = w.Write([]byte(mapping))
 	}))
 	t.Cleanup(mappingSrv.Close)
 
@@ -539,7 +544,7 @@ func TestClientGetImagesSeasonWithMALOnlyAndRatingWeightingSeparation(t *testing
 		AverageScore: 50,
 		Popularity:   500000, // huge popularity, no vote distribution
 	}
-	score, votes := aggregateAniListRating([]*AniListMedia{s1, s2NoStats}, MultiSeasonWeighted)
+	score, votes := aggregateAniListRating(s1, []*AniListMedia{s1, s2NoStats}, MultiSeasonWeighted)
 	if score != 90 || votes != 50000 {
 		t.Fatalf("aggregateAniListRating(mixed votes + popularity) = (%v, %d), want (90, 50000)", score, votes)
 	}
@@ -571,5 +576,67 @@ func TestClientGetImagesPropagatesMALAuthFailureAfterAniListSuccess(t *testing.T
 		SeasonNumber: &s2,
 	}); !errors.Is(err, ErrKeyRejected) {
 		t.Fatalf("GetImages(season 2, AniList ok + MAL 401) error = %v, want ErrKeyRejected", err)
+	}
+}
+
+func TestClientMissingPrimarySeason(t *testing.T) {
+	t.Parallel()
+	const mapping = `[
+		{"type":"TV","tvdb_id":70001,"anilist_id":2001,"season":{"tvdb":1}},
+		{"type":"TV","tvdb_id":70001,"anilist_id":2002,"season":{"tvdb":2}}
+	]`
+	media := map[int]map[string]any{2002: sampleMultiSeasonAniList()[2002]}
+	req := Request{ContentType: "series", ExternalIDs: map[string]string{"tvdb": "70001"}}
+	client, _, malHits := newMockProviderWithMapping(t, mapping, media, nil)
+	cfg := DefaultConfig()
+	cfg.EnableJikan = true
+	for _, mode := range []string{MultiSeasonWeighted, MultiSeasonFirstSeason} {
+		cfg.MultiSeasonRating = mode
+		client.SetConfig(cfg)
+		got, err := client.GetMetadata(t.Context(), req)
+		if err != nil || got == nil {
+			t.Fatalf("%s: GetMetadata = %+v, %v", mode, got, err)
+		}
+		if got.OriginalTitle != "" || got.Year != 0 || got.FirstAirDate != "" || got.PosterURL != "" || len(got.TitleAliases) != 0 {
+			t.Errorf("%s: later season supplied primary fields: %+v", mode, got)
+		}
+		rating, ok := got.RatingSources[RatingSourceAniList]
+		if mode == MultiSeasonWeighted && rating != (RatingSource{Score: 90, Votes: 3000}) || mode == MultiSeasonFirstSeason && ok {
+			t.Errorf("%s: unexpected ratings: %+v", mode, got.RatingSources)
+		}
+		if len(got.Studios) == 0 || len(got.Keywords) == 0 || len(got.Videos) != 1 || got.ShowStatus != "Ended" || got.LastAirDate != "2022-09-25" {
+			t.Errorf("%s: missing aggregate data: %+v", mode, got)
+		}
+	}
+	if malHits.Load() != 0 {
+		t.Error("queried MAL using a later season's ID")
+	}
+
+	mapped, _, _ := newMockProviderHarness(t, media, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/anime/3001" {
+			t.Errorf("unexpected MAL path %q", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"data":{"mal_id":3001,"title":"Primary","year":2020}}`))
+	})
+	mapped.SetConfig(cfg)
+	got, err := mapped.GetMetadata(t.Context(), req)
+	if err != nil || got == nil || got.OriginalTitle != "Primary" || got.Year != 2020 {
+		t.Fatalf("expected mapped MAL fallback, got %+v, %v", got, err)
+	}
+}
+
+func TestClientImagesWithoutPrimaryAniListID(t *testing.T) {
+	t.Parallel()
+	const mapping = `[
+		{"type":"TV","tvdb_id":70001,"mal_id":3001,"season":{"tvdb":1}},
+		{"type":"TV","tvdb_id":70001,"anilist_id":2002,"season":{"tvdb":2}}
+	]`
+	client, _, _ := newMockProviderWithMapping(t, mapping, sampleMultiSeasonAniList(), nil)
+	images, err := client.GetImages(t.Context(), ImageRequest{
+		ContentType: "series",
+		ExternalIDs: map[string]string{"tvdb": "70001"},
+	})
+	if err != nil || len(images) != 1 || images[0].Kind != "poster" || images[0].SeasonNumber == nil || *images[0].SeasonNumber != 2 {
+		t.Fatalf("expected only a season 2 poster, got %+v, %v", images, err)
 	}
 }
