@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Client orchestrates ID mapping (Fribb/anime-lists), AniList GraphQL batch
@@ -105,19 +106,53 @@ func (c *Client) Config() Config {
 	return c.cfg
 }
 
-// A transient failure only matters if neither source contributes usable data.
-// Keep rate limits visible to the bulk worker when both sources fail.
-type sourceFailures struct {
-	retry error
+// Reserve part of the caller's remaining time for a fallback or for returning
+// an existing result. Only the local budget expiring counts as an outage.
+func fetchWithinBudget[T any](ctx context.Context, reserve int, fetch func(context.Context) (T, error)) (T, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return fetch(ctx)
+	}
+	sourceCtx, cancel := context.WithDeadlineCause(ctx, deadline.Add(-time.Until(deadline)/time.Duration(reserve)), ErrUnavailable)
+	defer cancel()
+	value, err := fetch(sourceCtx)
+	if errors.Is(err, context.DeadlineExceeded) && errors.Is(context.Cause(sourceCtx), ErrUnavailable) {
+		return value, ErrUnavailable
+	}
+	return value, err
 }
 
-func (f *sourceFailures) check(ctx context.Context, err error) error {
+func (c *Client) fetchAniList(ctx context.Context, ids []int, fallback bool) (map[int]*AniListMedia, error) {
+	if !fallback {
+		return c.anilist.FetchMany(ctx, ids)
+	}
+	return fetchWithinBudget(ctx, 3, func(ctx context.Context) (map[int]*AniListMedia, error) {
+		return c.anilist.FetchMany(ctx, ids)
+	})
+}
+
+func (c *Client) fetchMAL(ctx context.Context, id int, key string, haveData bool) (*MALMedia, error) {
+	if !haveData {
+		return c.mal.Fetch(ctx, id, key)
+	}
+	return fetchWithinBudget(ctx, 10, func(ctx context.Context) (*MALMedia, error) {
+		return c.mal.Fetch(ctx, id, key)
+	})
+}
+
+// Retain the error until the caller can decide whether to accept partial data.
+// Keep rate limits visible to the bulk worker when both sources fail.
+type transientFailure struct {
+	err error
+}
+
+func (f *transientFailure) recordOrReturn(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
 	if errors.Is(err, ErrRateLimited) || errors.Is(err, ErrUnavailable) {
-		if f.retry == nil || errors.Is(err, ErrRateLimited) {
-			f.retry = err
+		if f.err == nil || errors.Is(err, ErrRateLimited) {
+			f.err = err
 		}
 		return nil
 	}
@@ -146,13 +181,13 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 		return nil, nil
 	}
 
-	var failures sourceFailures
+	var failure transientFailure
 	var orderedAniList []*AniListMedia
 	if cfg.EnableAniList {
 		alIDs := mapping.AniListIDs()
 		if len(alIDs) > 0 {
-			fetched, err := c.anilist.FetchMany(ctx, alIDs)
-			if err := failures.check(ctx, err); err != nil {
+			fetched, err := c.fetchAniList(ctx, alIDs, cfg.UseMAL() && mapping.Primary().MALID > 0 && !cfg.PreferRetries)
+			if err := failure.recordOrReturn(ctx, err); err != nil {
 				return nil, err
 			}
 			for _, id := range alIDs {
@@ -170,8 +205,8 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 			malID = orderedAniList[0].IDMal
 		}
 		if malID > 0 {
-			fetched, err := c.mal.Fetch(ctx, malID, cfg.MALClientID)
-			if err := failures.check(ctx, err); err != nil {
+			fetched, err := c.fetchMAL(ctx, malID, cfg.MALClientID, len(orderedAniList) > 0 && !cfg.PreferRetries)
+			if err := failure.recordOrReturn(ctx, err); err != nil {
 				return nil, err
 			}
 			malMedia = fetched
@@ -179,12 +214,12 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 	}
 
 	if len(orderedAniList) == 0 && malMedia == nil {
-		return nil, failures.retry
+		return nil, failure.err
 	}
 
 	result := buildResult(kind, orderedAniList, malMedia, cfg)
-	if failures.retry != nil && !result.hasMetadata() {
-		return nil, failures.retry
+	if failure.err != nil && (cfg.PreferRetries || !result.hasPartialEnrichment()) {
+		return nil, failure.err
 	}
 	return result, nil
 }
@@ -210,7 +245,7 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 		return nil, nil
 	}
 
-	var failures sourceFailures
+	var failure transientFailure
 	seenURL := make(map[string]struct{})
 	var images []Image
 	addImage := func(img Image) {
@@ -228,14 +263,16 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 
 	seasonScoped := req.SeasonNumber != nil && kind == contentKindSeries
 	var wantSeason int
+	malID := mapping.Primary().MALID
 	if seasonScoped {
 		wantSeason = *req.SeasonNumber
+		malID = mapping.MALIDForSeason(wantSeason)
 	}
 
 	if cfg.EnableAniList {
 		if alIDs := mapping.AniListIDs(); len(alIDs) > 0 {
-			fetched, err := c.anilist.FetchMany(ctx, alIDs)
-			if err := failures.check(ctx, err); err != nil {
+			fetched, err := c.fetchAniList(ctx, alIDs, cfg.UseMAL() && malID > 0)
+			if err := failure.recordOrReturn(ctx, err); err != nil {
 				return nil, err
 			}
 			seasonByID := mapping.SeasonMap()
@@ -275,16 +312,14 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 	}
 
 	if cfg.UseMAL() {
-		malID := mapping.Primary().MALID
 		var seasonPtr *int
 		if seasonScoped {
-			malID = mapping.MALIDForSeason(wantSeason)
 			s := wantSeason
 			seasonPtr = &s
 		}
 		if malID > 0 {
-			m, err := c.mal.Fetch(ctx, malID, cfg.MALClientID)
-			if err := failures.check(ctx, err); err != nil {
+			m, err := c.fetchMAL(ctx, malID, cfg.MALClientID, len(images) > 0)
+			if err := failure.recordOrReturn(ctx, err); err != nil {
 				return nil, err
 			}
 			if m != nil && m.PosterURL != "" {
@@ -294,7 +329,7 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 	}
 
 	if len(images) == 0 {
-		return nil, failures.retry
+		return nil, failure.err
 	}
 	return images, nil
 }

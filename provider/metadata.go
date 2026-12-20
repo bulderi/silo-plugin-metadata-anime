@@ -94,10 +94,11 @@ type Result struct {
 	PosterURL        string
 }
 
-func (r *Result) hasMetadata() bool {
-	return r.OriginalTitle != "" || len(r.TitleAliases) > 0 || r.Overview != "" ||
-		r.Year > 0 || r.ReleaseDate != "" || r.FirstAirDate != "" || r.LastAirDate != "" ||
-		r.Runtime > 0 || r.OriginalLanguage != "" || len(r.Genres) > 0 ||
-		len(r.Studios) > 0 || len(r.Keywords) > 0 || r.ShowStatus != "" ||
-		len(r.RatingSources) > 0 || len(r.People) > 0 || len(r.Videos) > 0 || r.PosterURL != ""
+// A partial response completes bulk enrichment. Require a rating, artwork,
+// descriptive content or a mergeable list before giving up a retry. Basic
+// fill-empty fields like year, status and language alone rarely add anything.
+func (r *Result) hasPartialEnrichment() bool {
+	return len(r.RatingSources) > 0 || r.PosterURL != "" || r.Overview != "" ||
+		len(r.TitleAliases) > 0 || len(r.Genres) > 0 || len(r.Studios) > 0 ||
+		len(r.Keywords) > 0 || len(r.People) > 0 || len(r.Videos) > 0
 }

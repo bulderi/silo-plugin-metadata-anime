@@ -237,7 +237,7 @@ func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter
 		wait := parseRetryAfter(resp.Header.Get("Retry-After"), c.now(), malDefaultPause)
 		c.gate.pauseUntil(c.now().Add(wait), label+" HTTP 429")
 		return nil, false, ErrRateLimited
-	case resp.StatusCode >= 500:
+	case sourceUnavailable(resp.StatusCode):
 		return nil, false, fmt.Errorf("%w: %s HTTP %d", ErrUnavailable, label, resp.StatusCode)
 	case resp.StatusCode != http.StatusOK:
 		return nil, false, fmt.Errorf("%w: %s HTTP %d", ErrUnusableAnswer, label, resp.StatusCode)
@@ -252,6 +252,9 @@ func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter
 	}
 	if len(body) > malMaxBodyBytes {
 		return nil, false, fmt.Errorf("%w: %s response too large", ErrUnusableAnswer, label)
+	}
+	if maintenancePage(body) {
+		return nil, false, ErrUnavailable
 	}
 	return body, false, nil
 }

@@ -173,6 +173,7 @@ func configFromEntries(entries []*pluginv1.ConfigEntry) provider.Config {
 		m := entry.GetValue().AsMap()
 		switch entry.GetKey() {
 		case "sources":
+			cfg.PreferRetries, _ = m["prefer_retries"].(bool)
 			if v, ok := m["anilist"].(bool); ok {
 				cfg.EnableAniList = v
 			}

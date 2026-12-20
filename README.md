@@ -83,6 +83,14 @@ amd64, and FreeBSD arm64, and signed with GitHub build provenance attestations.
 - **Avoid duplicate MAL lookups.** If you already fetch MyAnimeList ratings
   through another plugin (such as MDBList), leave both MyAnimeList options off
   and let this plugin focus on AniList.
+- **Partial metadata and retries.** By default, if one source is down or
+  rate-limited, you get useful data from the other. Silo marks the title as
+  found, so later bulk passes skip it. Refresh the title after recovery to
+  fill gaps. To keep titles eligible for automatic retries, enable **Prefer
+  retries over partial metadata** under **Metadata sources**. This returns a
+  retryable error instead of partial metadata and can pause the entire bulk
+  pass. The setting applies to all metadata requests. The artwork picker
+  still shows available images.
 - **Rate-limit friendly.** AniList lookups coalesce into batches of up to 50
   IDs per GraphQL request, stay paced below AniList's per-minute limit (`26/min`,
   burst `2`, adapting automatically to `X-RateLimit-Limit`), await short
@@ -121,12 +129,17 @@ amd64, and FreeBSD arm64, and signed with GitHub build provenance attestations.
 
 ### Failure and gRPC status mapping
 
-An unknown or non-anime title returns an empty response with `OK`. If one
-source is unavailable or rate-limited, the plugin returns usable metadata or
-artwork from the other source with `OK`. When neither source contributes
-anything, the plugin reports the failure and gives rate limits priority over
-outages. Cancellation, rejected credentials, and unusable responses still
-return errors.
+An unknown or non-anime title returns an empty response with `OK`. By default,
+a partial metadata response requires a rating, poster, overview, or a nonempty
+list such as aliases or studios. Basic fields like year, status and language
+alone preserve the retryable error. If both sources fail temporarily, rate
+limits take priority over outages. Caller cancellation, rejected credentials
+and malformed responses still return errors.
+
+When a caller sets a deadline, the plugin reserves a third of the remaining
+time for a mapped MAL fallback and a tenth of the time left before a MAL
+lookup to return existing AniList data. Metadata requests that prioritize
+retries use the full caller budget.
 
 Upstream failures map to gRPC statuses so Silo's bulk enrichment worker can distinguish
 a miss from a retryable problem:
@@ -135,7 +148,7 @@ a miss from a retryable problem:
 |---|---|
 | Upstream rate limit hit (HTTP/GraphQL 429, active pause, or limiter wait exceeding deadline) | `RESOURCE_EXHAUSTED` |
 | Configured MAL Client ID rejected (HTTP 401 or 403) | `UNAUTHENTICATED` |
-| Upstream unreachable, HTTP 5xx, blocked cross-origin redirect, or mapping fetch failure without cache | `UNAVAILABLE` |
+| Upstream unreachable, HTTP 5xx or 408, public API 403, recognized HTML maintenance page, blocked cross-origin redirect, or mapping fetch failure without cache | `UNAVAILABLE` |
 | Unusable or oversized upstream response | `INTERNAL` |
 | Caller context canceled or deadline exceeded | `CANCELED` / `DEADLINE_EXCEEDED` |
 

@@ -569,7 +569,7 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 	}
 	c.observeRateHeaders(resp.Header)
 
-	if resp.StatusCode >= 500 {
+	if sourceUnavailable(resp.StatusCode) {
 		return nil, fmt.Errorf("%w: AniList HTTP %d", ErrUnavailable, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -584,6 +584,9 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 		return nil, fmt.Errorf("%w: AniList response too large", ErrUnusableAnswer)
 	}
 
+	if maintenancePage(body) {
+		return nil, ErrUnavailable
+	}
 	out, gqlErrs, err := decodeAniListBatchResponse(body)
 	if err != nil {
 		return nil, err
@@ -595,7 +598,7 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 				c.gate.pauseUntil(c.now().Add(wait), "GraphQL 429")
 				return nil, ErrRateLimited
 			}
-			if e.Status >= 500 {
+			if sourceUnavailable(e.Status) || (e.Status == 0 && strings.EqualFold(strings.TrimSpace(e.Message), "Internal Server Error")) {
 				return nil, fmt.Errorf("%w: AniList GraphQL %d: %s", ErrUnavailable, e.Status, e.Message)
 			}
 		}

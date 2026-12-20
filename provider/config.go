@@ -14,6 +14,7 @@ const (
 // ratings, while leaving optional MyAnimeList lookups disabled until opted in.
 type Config struct {
 	// Sources
+	PreferRetries bool
 	EnableAniList bool
 	EnableJikan   bool
 	MALClientID   string

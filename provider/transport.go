@@ -135,3 +135,16 @@ func (g *pauseGate) reset() {
 	g.logged = false
 	g.mu.Unlock()
 }
+
+// Official MAL authentication failures are handled before this check.
+func sourceUnavailable(status int) bool {
+	return status >= 500 || status == http.StatusRequestTimeout || status == http.StatusForbidden
+}
+
+func maintenancePage(body []byte) bool {
+	if http.DetectContentType(body) != "text/html; charset=utf-8" {
+		return false
+	}
+	page := strings.ToLower(string(body))
+	return strings.Contains(page, "maintenance") || strings.Contains(page, "service unavailable")
+}

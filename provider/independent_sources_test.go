@@ -19,9 +19,7 @@ func TestIndependentSources(t *testing.T) {
 	ctx := t.Context()
 
 	t.Run("Jikan outage", func(t *testing.T) {
-		c, _, _ := newMockProviderHarness(t, sampleMultiSeasonAniList(), func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusServiceUnavailable)
-		})
+		c, _, _ := newMockProviderHarness(t, sampleMultiSeasonAniList(), respondStatus(http.StatusServiceUnavailable))
 		c.SetConfig(cfg)
 		got, err := c.GetMetadata(ctx, req)
 		if err != nil || got == nil || got.RatingSources[RatingSourceAniList].Score == 0 {
@@ -50,9 +48,7 @@ func TestIndependentSources(t *testing.T) {
 	})
 
 	t.Run("empty AniList record and Jikan paused", func(t *testing.T) {
-		c, _, hits := newMockProviderHarness(t, map[int]map[string]any{2001: {"id": 2001}}, func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusTooManyRequests)
-		})
+		c, _, hits := newMockProviderHarness(t, map[int]map[string]any{2001: {"id": 2001}}, respondStatus(http.StatusTooManyRequests))
 		c.SetConfig(cfg)
 		if got, err := c.GetMetadata(ctx, req); got != nil || !errors.Is(err, ErrRateLimited) {
 			t.Fatalf("want rate limit, got %+v, %v", got, err)
@@ -63,17 +59,16 @@ func TestIndependentSources(t *testing.T) {
 	})
 
 	t.Run("Jikan rate limit during AniList outage", func(t *testing.T) {
-		c, _, _ := newMockProviderHarness(t, nil, func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusTooManyRequests)
-		})
+		c, _, _ := newMockProviderHarness(t, nil, respondStatus(http.StatusTooManyRequests))
 		c.SetConfig(cfg)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusServiceUnavailable)
-		}))
+		srv := httptest.NewServer(respondStatus(http.StatusServiceUnavailable))
 		defer srv.Close()
 		c.anilist = NewAniListClient(WithAniListEndpoint(srv.URL))
 		if got, err := c.GetMetadata(ctx, req); got != nil || !errors.Is(err, ErrRateLimited) {
 			t.Fatalf("want rate limit, got %+v, %v", got, err)
+		}
+		if imgs, err := c.GetImages(ctx, art); imgs != nil || !errors.Is(err, ErrRateLimited) {
+			t.Fatalf("want rate limit for images, got %+v, %v", imgs, err)
 		}
 	})
 
@@ -86,6 +81,77 @@ func TestIndependentSources(t *testing.T) {
 		})
 		c.SetConfig(cfg)
 		if got, err := c.GetMetadata(ctx, req); got != nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("want cancellation, got %+v, %v", got, err)
+		}
+	})
+}
+
+func TestPartialMetadataNeedsEnrichment(t *testing.T) {
+	c, _, _ := newMockProviderHarness(t, map[int]map[string]any{2001: {"id": 2001, "countryOfOrigin": "JP", "seasonYear": 2020, "status": "RELEASING"}}, respondStatus(503))
+	cfg := DefaultConfig()
+	cfg.EnableJikan = true
+	c.SetConfig(cfg)
+	got, err := c.GetMetadata(t.Context(), Request{ContentType: "series", ExternalIDs: map[string]string{"tvdb": "70001"}})
+	if got != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want outage for basic fields only, got %+v, %v", got, err)
+	}
+}
+
+func respondStatus(code int) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) }
+}
+
+func TestSourceDeadlines(t *testing.T) {
+	ids := map[string]string{"tvdb": "70001"}
+	req := Request{ContentType: "series", ExternalIDs: ids}
+	art := ImageRequest{ContentType: "series", ExternalIDs: ids}
+	cfg := DefaultConfig()
+	cfg.EnableJikan = true
+	t.Run("slow MAL", func(t *testing.T) {
+		c, _, _ := newMockProviderHarness(t, sampleMultiSeasonAniList(), func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+		c.SetConfig(cfg)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		got, err := c.GetMetadata(ctx, req)
+		if err != nil || ctx.Err() != nil || got == nil || got.RatingSources[RatingSourceAniList].Score == 0 {
+			t.Fatalf("want AniList before deadline, got %+v, %v", got, err)
+		}
+	})
+	t.Run("slow AniList", func(t *testing.T) {
+		c, _, _ := newMockProviderHarness(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"data":{"mal_id":3001,"images":{"jpg":{"large_image_url":"https://example.org/art.jpg"}}}}`))
+		})
+		c.SetConfig(cfg)
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+		defer srv.Close()
+		defer close(release)
+		c.anilist = NewAniListClient(WithAniListEndpoint(srv.URL))
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		got, err := c.GetImages(ctx, art)
+		if err != nil || ctx.Err() != nil || len(got) != 1 || got[0].URL != "https://example.org/art.jpg" {
+			t.Fatalf("want MAL before deadline, got %+v, %v", got, err)
+		}
+	})
+	t.Run("caller deadline", func(t *testing.T) {
+		c, _, _ := newMockProviderHarness(t, sampleMultiSeasonAniList(), nil)
+		c.SetConfig(cfg)
+		ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer cancel()
+		if _, err := c.GetMetadata(ctx, req); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		if _, err := c.GetImages(ctx, art); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	})
+	t.Run("cancel during artwork lookup", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c, _, _ := newMockProviderHarness(t, sampleMultiSeasonAniList(), func(w http.ResponseWriter, _ *http.Request) { cancel(); w.WriteHeader(503) })
+		c.SetConfig(cfg)
+		if got, err := c.GetImages(ctx, art); got != nil || !errors.Is(err, context.Canceled) {
 			t.Fatalf("want cancellation, got %+v, %v", got, err)
 		}
 	})

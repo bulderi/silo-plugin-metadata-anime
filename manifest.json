@@ -80,7 +80,7 @@
       "key": "sources",
       "title": "Metadata sources",
       "description": "Choose which anime databases to query. AniList requires no API key and batches up to 50 titles per request. Non-anime titles are skipped locally with zero network calls.",
-      "json_schema": "{\"type\":\"object\",\"properties\":{\"anilist\":{\"type\":\"boolean\"},\"mal_jikan\":{\"type\":\"boolean\"},\"mal_client_id\":{\"type\":\"string\"}},\"additionalProperties\":false}",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"anilist\":{\"type\":\"boolean\"},\"prefer_retries\":{\"type\":\"boolean\"},\"mal_jikan\":{\"type\":\"boolean\"},\"mal_client_id\":{\"type\":\"string\"}},\"additionalProperties\":false}",
       "required": false,
       "admin_form": {
         "submit_label": "Save sources",
@@ -91,6 +91,13 @@
             "description": "Public AniList GraphQL API (no key required). Provides AniList ratings, ranked tags, animation studios, Romaji titles, trailers, and cover/banner artwork in 50-item batches.",
             "control": "ADMIN_FORM_CONTROL_SWITCH",
             "default_value": true
+          },
+          {
+            "key": "prefer_retries",
+            "label": "Prefer retries over partial metadata",
+            "description": "Return a retryable error when either source is temporarily unavailable. This lets bulk enrichment retry later but can pause the entire pass. Artwork lookups still return available images.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": false
           },
           {
             "key": "mal_jikan",
