@@ -38,7 +38,7 @@ func buildResult(kind contentKind, primary *AniListMedia, alMedia []*AniListMedi
 				res.Runtime = primary.Duration
 			}
 		} else {
-			res.FirstAirDate = earliestStartDate(alMedia)
+			res.FirstAirDate = primary.StartDate.FormatISO()
 		}
 
 		res.Genres = cleanStringList(primary.Genres)
@@ -69,9 +69,6 @@ func buildResult(kind contentKind, primary *AniListMedia, alMedia []*AniListMedi
 		}
 		if cfg.IncludeTags && cfg.MaxTags > 0 {
 			res.Keywords = collectAniListTags(alMedia, cfg.MinTagRank, cfg.HideSpoilerTags, cfg.MaxTags)
-		}
-		if cfg.IncludeTrailers {
-			res.Videos = collectAniListVideos(alMedia)
 		}
 	}
 
@@ -127,21 +124,14 @@ func buildResult(kind contentKind, primary *AniListMedia, alMedia []*AniListMedi
 		if cfg.IncludeStudios && len(res.Studios) == 0 {
 			res.Studios = cleanStringList(malMedia.Studios)
 		}
-		if cfg.IncludeTrailers && len(res.Videos) == 0 && malMedia.TrailerYouTube != "" {
-			res.Videos = []Video{{
-				ProviderKey: fmt.Sprintf("mal:%d:%s", malMedia.ID, malMedia.TrailerYouTube),
-				Kind:        "trailer",
-				Site:        "youtube",
-				SiteKey:     malMedia.TrailerYouTube,
-				Name:        "Official Trailer",
-				IsOfficial:  true,
-			}}
-		}
 		if cfg.IncludeArtwork && res.PosterURL == "" {
 			res.PosterURL = ValidHTTPSURL(malMedia.PosterURL)
 		}
 	}
 
+	if cfg.IncludeTrailers {
+		res.Videos = collectVideos(primary, alMedia, malMedia)
+	}
 	if len(res.RatingSources) == 0 {
 		res.RatingSources = nil
 	}
@@ -390,16 +380,35 @@ func mapAniListStaffRole(role string) string {
 	}
 }
 
-func collectAniListVideos(entries []*AniListMedia) []Video {
+func aniListTrailer(m *AniListMedia) (string, string) {
+	if m == nil || m.Trailer == nil {
+		return "", ""
+	}
+	site := strings.ToLower(strings.TrimSpace(m.Trailer.Site))
+	if site != "youtube" && site != "dailymotion" {
+		return "", ""
+	}
+	return site, strings.TrimSpace(m.Trailer.ID)
+}
+
+func collectVideos(primary *AniListMedia, entries []*AniListMedia, mal *MALMedia) []Video {
 	var out []Video
 	seen := make(map[string]struct{})
+	// Only a usable primary trailer takes precedence over MAL.
+	if _, key := aniListTrailer(primary); key == "" && mal != nil && mal.TrailerYouTube != "" {
+		out = append(out, Video{
+			ProviderKey: fmt.Sprintf("mal:%d:%s", mal.ID, mal.TrailerYouTube),
+			Kind:        "trailer",
+			Site:        "youtube",
+			SiteKey:     mal.TrailerYouTube,
+			Name:        "Official Trailer",
+			IsOfficial:  true,
+		})
+		seen["youtube|"+mal.TrailerYouTube] = struct{}{}
+	}
 	for _, m := range entries {
-		if m.Trailer == nil {
-			continue
-		}
-		site := strings.ToLower(strings.TrimSpace(m.Trailer.Site))
-		key := strings.TrimSpace(m.Trailer.ID)
-		if key == "" || (site != "youtube" && site != "dailymotion") {
+		site, key := aniListTrailer(m)
+		if key == "" {
 			continue
 		}
 		dedup := site + "|" + key
@@ -408,8 +417,12 @@ func collectAniListVideos(entries []*AniListMedia) []Video {
 		}
 		seen[dedup] = struct{}{}
 		name := "Official Trailer"
-		if title := firstNonEmpty(m.Title.English, m.Title.Romaji); title != "" && len(entries) > 1 {
-			name = title + " - Trailer"
+		if m != primary || len(entries) > 1 {
+			if title := firstNonEmpty(m.Title.English, m.Title.Romaji, m.Title.Native); title != "" {
+				name = title + " - Trailer"
+			} else if m != primary {
+				name = "Season Trailer"
+			}
 		}
 		out = append(out, Video{
 			ProviderKey: fmt.Sprintf("anilist:%d:%s", m.ID, key),
@@ -431,17 +444,6 @@ func firstYear(m *AniListMedia) int {
 		return m.SeasonYear
 	}
 	return 0
-}
-
-func earliestStartDate(entries []*AniListMedia) string {
-	best := ""
-	for _, m := range entries {
-		d := m.StartDate.FormatISO()
-		if d != "" && (best == "" || d < best) {
-			best = d
-		}
-	}
-	return best
 }
 
 func latestEndDate(entries []*AniListMedia) string {

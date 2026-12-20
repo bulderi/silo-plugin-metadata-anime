@@ -670,3 +670,61 @@ func TestClientImagesWithoutPrimaryAniListID(t *testing.T) {
 		t.Fatalf("expected only a season 2 poster, got %+v, %v", images, err)
 	}
 }
+
+func TestSeriesPremiereWithPartialPrimaryDate(t *testing.T) {
+	t.Parallel()
+	primary := &AniListMedia{StartDate: AniListDate{Year: 2020, Month: 10}}
+	later := &AniListMedia{StartDate: AniListDate{Year: 2022, Month: 4, Day: 10}}
+	entries := []*AniListMedia{primary, later}
+	got := buildResult(contentKindSeries, primary, entries, nil, DefaultConfig())
+	if got.Year != 2020 || got.FirstAirDate != "" {
+		t.Errorf("partial premiere: year=%d date=%q", got.Year, got.FirstAirDate)
+	}
+	mal := &MALMedia{StartDate: "2020-10-03"}
+	got = buildResult(contentKindSeries, primary, entries, mal, DefaultConfig())
+	if got.FirstAirDate != mal.StartDate {
+		t.Errorf("expected MAL premiere, got %q", got.FirstAirDate)
+	}
+}
+
+func TestSeriesTrailerFallback(t *testing.T) {
+	t.Parallel()
+	media := sampleMultiSeasonAniList()
+	delete(media, 2001)
+	delete(media, 2003)
+	client, _, _ := newMockProviderHarness(t, media, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"mal_id":3001,"trailer":{"youtube_id":"ytPrimary"}}}`))
+	})
+	cfg := DefaultConfig()
+	cfg.EnableJikan = true
+	client.SetConfig(cfg)
+	got, err := client.GetMetadata(t.Context(), Request{
+		ContentType: "series",
+		ExternalIDs: map[string]string{"tvdb": "70001"},
+	})
+	if err != nil || got == nil {
+		t.Fatalf("GetMetadata = %+v, %v", got, err)
+	}
+	if len(got.Videos) != 2 || got.Videos[0].SiteKey != "ytPrimary" ||
+		got.Videos[1].Name != "Black Knight Season 2 - Trailer" || got.Videos[1].SiteKey != "ytS2Trailer" {
+		t.Fatalf("expected primary MAL trailer followed by named season trailer, got %+v", got.Videos)
+	}
+}
+
+func TestSeriesTrailerPriorityAndDuplicates(t *testing.T) {
+	t.Parallel()
+	primary := &AniListMedia{ID: 1, Trailer: &AniListTrailer{Site: "youtube", ID: "first"}}
+	later := &AniListMedia{ID: 2, Trailer: &AniListTrailer{Site: "YouTube", ID: "second"}}
+	entries := []*AniListMedia{primary, later}
+	mal := &MALMedia{ID: 3, TrailerYouTube: "fallback"}
+	got := collectVideos(primary, entries, mal)
+	if len(got) != 2 || got[0].SiteKey != "first" || got[1].Name != "Season Trailer" {
+		t.Fatalf("expected AniList trailers only, got %+v", got)
+	}
+	primary.Trailer = nil
+	mal.TrailerYouTube = "second"
+	got = collectVideos(primary, entries, mal)
+	if len(got) != 1 || got[0].ProviderKey != "mal:3:second" {
+		t.Fatalf("expected one copy of shared trailer, got %+v", got)
+	}
+}
