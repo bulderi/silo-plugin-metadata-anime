@@ -3,6 +3,25 @@
 Notable changes to Anime Metadata (AniList & MAL) for Silo. Versions follow
 `version` in `manifest.json`, and each release is tagged `v<version>`.
 
+## 1.1.0 — 2026-12-20
+
+- Keep useful metadata and artwork from AniList or MyAnimeList when the other
+  source is temporarily unavailable or rate-limited. If neither source can
+  help, return a retryable error.
+- Added **Prefer retries over partial metadata** in Metadata sources. By
+  default, Silo marks a partial result as found and skips it in later bulk
+  passes. Enable this option to retry later instead. A retryable error can
+  pause the bulk pass. The artwork picker still shows available images.
+- Fixed a bug that let a later season supply series metadata, artwork, the
+  first-season rating, or the MyAnimeList ID when AniList omitted the primary
+  season. Available seasons still contribute to weighted ratings, studios,
+  tags, trailers, series status, and the last air date.
+- Use the primary season's MyAnimeList premiere date when its AniList date is
+  incomplete. Leave the date empty if neither source provides it.
+- Label later-season trailers separately and keep the primary MyAnimeList
+  trailer when AniList has no usable trailer for the primary season. Shared
+  YouTube videos appear only once.
+
 ## 1.0.1 — 2026-12-13
 
 Bug-fix and CI hardening patch release.
