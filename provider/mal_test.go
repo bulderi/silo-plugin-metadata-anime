@@ -170,6 +170,13 @@ func TestMALClientStatusHandling(t *testing.T) {
 			wantErr:  ErrKeyRejected,
 		},
 		{
+			name:     "jikan 403 -> ErrUnavailable",
+			clientID: "",
+			status:   http.StatusForbidden,
+			body:     `{"status":403}`,
+			wantErr:  ErrUnavailable,
+		},
+		{
 			name:     "official 429 -> ErrRateLimited",
 			clientID: "ok-id",
 			status:   http.StatusTooManyRequests,

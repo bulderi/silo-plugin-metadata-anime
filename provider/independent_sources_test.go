@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -134,6 +135,38 @@ func TestSourceDeadlines(t *testing.T) {
 			t.Fatalf("want MAL before deadline, got %+v, %v", got, err)
 		}
 	})
+	for _, slow := range []string{"AniList", "MAL"} {
+		t.Run("strict slow "+slow, func(t *testing.T) {
+			t.Parallel()
+			// AniList batches outlive individual callers. Release the blocked
+			// server explicitly once the caller has returned.
+			release := make(chan struct{})
+			var started atomic.Int32
+			block := func(http.ResponseWriter, *http.Request) {
+				started.Add(1)
+				<-release
+			}
+			c, _, malHits := newMockProviderHarness(t, sampleMultiSeasonAniList(), block)
+			defer close(release)
+			if slow == "AniList" {
+				srv := httptest.NewServer(http.HandlerFunc(block))
+				t.Cleanup(srv.Close)
+				c.anilist = NewAniListClient(WithAniListEndpoint(srv.URL))
+			}
+			strict := cfg
+			strict.PreferRetries = true
+			c.SetConfig(strict)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			got, err := c.GetMetadata(ctx, req)
+			if got != nil || !errors.Is(err, context.DeadlineExceeded) || ctx.Err() == nil {
+				t.Fatalf("want caller deadline, got %+v, %v (caller %v)", got, err, ctx.Err())
+			}
+			if started.Load() != 1 || (malHits.Load() > 0) != (slow == "MAL") {
+				t.Fatalf("slow %s: blocked requests = %d, MAL calls = %d", slow, started.Load(), malHits.Load())
+			}
+		})
+	}
 	t.Run("caller deadline", func(t *testing.T) {
 		c, _, _ := newMockProviderHarness(t, sampleMultiSeasonAniList(), nil)
 		c.SetConfig(cfg)

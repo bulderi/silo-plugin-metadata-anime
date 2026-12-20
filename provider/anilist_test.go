@@ -459,6 +459,18 @@ func TestAniListClientErrorResponses(t *testing.T) {
 			wantErr: ErrUnusableAnswer,
 		},
 		{
+			name:    "graphql 403 error",
+			status:  http.StatusOK,
+			body:    `{"errors":[{"message":"Forbidden","status":403}]}`,
+			wantErr: ErrUnavailable,
+		},
+		{
+			name:    "graphql 408 error",
+			status:  http.StatusOK,
+			body:    `{"errors":[{"message":"Request timeout","status":408}]}`,
+			wantErr: ErrUnavailable,
+		},
+		{
 			name:    "graphql 429 error",
 			status:  http.StatusOK,
 			body:    `{"data":{"Page":{"media":[]}},"errors":[{"message":"Too Many Requests","status":429}]}`,
