@@ -585,7 +585,11 @@ func TestClientMissingPrimarySeason(t *testing.T) {
 		{"type":"TV","tvdb_id":70001,"anilist_id":2001,"season":{"tvdb":1}},
 		{"type":"TV","tvdb_id":70001,"anilist_id":2002,"season":{"tvdb":2}}
 	]`
-	media := map[int]map[string]any{2002: sampleMultiSeasonAniList()[2002]}
+	seasons := sampleMultiSeasonAniList()
+	media := map[int]map[string]any{2002: seasons[2002]}
+	media[2002]["description"] = "Second season synopsis."
+	media[2002]["genres"] = []string{"Drama"}
+	media[2002]["staff"] = seasons[2001]["staff"]
 	req := Request{ContentType: "series", ExternalIDs: map[string]string{"tvdb": "70001"}}
 	client, _, malHits := newMockProviderWithMapping(t, mapping, media, nil)
 	cfg := DefaultConfig()
@@ -597,7 +601,9 @@ func TestClientMissingPrimarySeason(t *testing.T) {
 		if err != nil || got == nil {
 			t.Fatalf("%s: GetMetadata = %+v, %v", mode, got, err)
 		}
-		if got.OriginalTitle != "" || got.Year != 0 || got.FirstAirDate != "" || got.PosterURL != "" || len(got.TitleAliases) != 0 {
+		if got.OriginalTitle != "" || got.Year != 0 || got.FirstAirDate != "" || got.PosterURL != "" ||
+			len(got.TitleAliases) != 0 || got.OriginalLanguage != "" || got.Overview != "" ||
+			got.OverviewLanguage != "" || len(got.Genres) != 0 || len(got.People) != 0 {
 			t.Errorf("%s: later season supplied primary fields: %+v", mode, got)
 		}
 		rating, ok := got.RatingSources[RatingSourceAniList]
@@ -622,6 +628,30 @@ func TestClientMissingPrimarySeason(t *testing.T) {
 	got, err := mapped.GetMetadata(t.Context(), req)
 	if err != nil || got == nil || got.OriginalTitle != "Primary" || got.Year != 2020 {
 		t.Fatalf("expected mapped MAL fallback, got %+v, %v", got, err)
+	}
+}
+
+func TestClientUsesPrimaryAniListMALID(t *testing.T) {
+	t.Parallel()
+	const mapping = `[
+		{"type":"TV","tvdb_id":70001,"anilist_id":2001,"season":{"tvdb":1}},
+		{"type":"TV","tvdb_id":70001,"anilist_id":2002,"season":{"tvdb":2}}
+	]`
+	client, _, hits := newMockProviderWithMapping(t, mapping, sampleMultiSeasonAniList(), func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/anime/3001" {
+			t.Errorf("unexpected MAL path %q", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"data":{"mal_id":3001,"score":8.5}}`))
+	})
+	cfg := DefaultConfig()
+	cfg.EnableJikan = true
+	client.SetConfig(cfg)
+	got, err := client.GetMetadata(t.Context(), Request{
+		ContentType: "series",
+		ExternalIDs: map[string]string{"tvdb": "70001"},
+	})
+	if err != nil || got == nil || hits.Load() != 1 || got.RatingSources[RatingSourceMyAnimeList].Score != 85 {
+		t.Fatalf("expected one primary MAL lookup and rating, got %d calls, %+v, %v", hits.Load(), got, err)
 	}
 }
 
