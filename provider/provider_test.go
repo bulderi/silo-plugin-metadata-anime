@@ -728,3 +728,13 @@ func TestSeriesTrailerPriorityAndDuplicates(t *testing.T) {
 		t.Fatalf("expected one copy of shared trailer, got %+v", got)
 	}
 }
+
+func TestSeasonTrailerUsesNativeTitle(t *testing.T) {
+	t.Parallel()
+	later := &AniListMedia{ID: 2, Trailer: &AniListTrailer{Site: "youtube", ID: "second"}}
+	later.Title.Native = "星の旅 第二期"
+	got := collectVideos(nil, []*AniListMedia{later}, nil)
+	if len(got) != 1 || got[0].Name != "星の旅 第二期 - Trailer" {
+		t.Fatalf("expected native season title, got %+v", got)
+	}
+}
