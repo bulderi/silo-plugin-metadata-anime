@@ -132,9 +132,13 @@ amd64, and FreeBSD arm64, and signed with GitHub build provenance attestations.
 An unknown or non-anime title returns an empty response with `OK`. By default,
 a partial metadata response requires a rating, poster, overview, or a nonempty
 list such as aliases or studios. If only basic fields such as year, status or
-language are available, the plugin returns the retryable error. If both sources fail temporarily, rate
-limits take priority over outages. Caller cancellation, rejected credentials
-and malformed responses still return errors.
+language are available, the plugin returns the retryable error.
+
+When both sources fail, a rate limit takes priority over an outage. A malformed
+MAL response preserves an earlier retryable AniList error. Rejected MAL
+credentials and caller cancellation take precedence. With **Prefer retries
+over partial metadata** enabled, a temporary AniList failure ends the metadata
+lookup immediately, without contacting MAL.
 
 When a caller sets a deadline, the plugin reserves a third of the remaining
 time for a mapped MAL fallback and a tenth of the time left before a MAL

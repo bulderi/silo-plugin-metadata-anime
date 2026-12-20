@@ -53,3 +53,41 @@ func TestPartialMovieRPC(t *testing.T) {
 		})
 	}
 }
+
+func TestSourceFailurePriorityRPC(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		al, mal         int
+		partial, strict codes.Code
+	}{
+		{"paused and malformed", 429, 200, codes.ResourceExhausted, codes.ResourceExhausted},
+		{"down and malformed", 503, 200, codes.Unavailable, codes.Unavailable},
+		{"paused and rejected", 429, 401, codes.Unauthenticated, codes.ResourceExhausted},
+		{"down and rejected", 503, 401, codes.Unauthenticated, codes.Unavailable},
+		{"paused and down", 429, 503, codes.ResourceExhausted, codes.ResourceExhausted},
+		{"down and paused", 503, 429, codes.ResourceExhausted, codes.Unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			ids := mustStruct(t, map[string]any{"tmdb": "90100"})
+			for _, strict := range []bool{false, true} {
+				ms, _, hits := newTestMetadataServer(t, tc.al, "", tc.mal, "broken")
+				if err := ms.configure(ctx, []*pluginv1.ConfigEntry{{Key: "sources", Value: mustStruct(t, map[string]any{"mal_client_id": "synthetic", "prefer_retries": strict})}}); err != nil {
+					t.Fatal(err)
+				}
+				want, calls := tc.partial, int32(1)
+				if strict {
+					want, calls = tc.strict, 0
+				}
+				got, err := ms.GetMetadata(ctx, &pluginv1.GetMetadataRequest{ItemType: "movie", ProviderIds: ids})
+				if got != nil || status.Code(err) != want || hits.Load() != calls {
+					t.Errorf("strict=%t: want %v and %d MAL calls, got %v, %v and %d", strict, want, calls, got, err, hits.Load())
+				}
+				art, err := ms.GetImages(ctx, &pluginv1.GetImagesRequest{ItemType: "movie", ProviderIds: ids})
+				if art != nil || status.Code(err) != tc.partial {
+					t.Errorf("want artwork error %v, got %v, %v", tc.partial, art, err)
+				}
+			}
+		})
+	}
+}

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -113,7 +114,7 @@ const (
 
 // Reserve part of the caller's remaining time for a fallback or for returning
 // an existing result. Only the local budget expiring counts as an outage.
-func fetchWithinBudget[T any](ctx context.Context, reserve bool, reserveDivisor int, fetch func(context.Context) (T, error)) (T, error) {
+func fetchWithinBudget[T any](ctx context.Context, source string, reserve bool, reserveDivisor int, fetch func(context.Context) (T, error)) (T, error) {
 	deadline, ok := ctx.Deadline()
 	if !reserve || !ok {
 		return fetch(ctx)
@@ -122,19 +123,19 @@ func fetchWithinBudget[T any](ctx context.Context, reserve bool, reserveDivisor 
 	defer cancel()
 	value, err := fetch(sourceCtx)
 	if errors.Is(err, context.DeadlineExceeded) && errors.Is(context.Cause(sourceCtx), ErrUnavailable) {
-		return value, ErrUnavailable
+		return value, fmt.Errorf("%w: %s lookup budget exhausted", ErrUnavailable, source)
 	}
 	return value, err
 }
 
 func (c *Client) fetchAniList(ctx context.Context, ids []int, fallback bool) (map[int]*AniListMedia, error) {
-	return fetchWithinBudget(ctx, fallback, fallbackReserveDivisor, func(ctx context.Context) (map[int]*AniListMedia, error) {
+	return fetchWithinBudget(ctx, "AniList", fallback, fallbackReserveDivisor, func(ctx context.Context) (map[int]*AniListMedia, error) {
 		return c.anilist.FetchMany(ctx, ids)
 	})
 }
 
 func (c *Client) fetchMAL(ctx context.Context, id int, key string, haveData bool) (*MALMedia, error) {
-	return fetchWithinBudget(ctx, haveData, returnReserveDivisor, func(ctx context.Context) (*MALMedia, error) {
+	return fetchWithinBudget(ctx, "MAL", haveData, returnReserveDivisor, func(ctx context.Context) (*MALMedia, error) {
 		return c.mal.Fetch(ctx, id, key)
 	})
 }
@@ -148,6 +149,11 @@ type transientFailure struct {
 func (f *transientFailure) recordOrReturn(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
+	}
+	// Keep a retryable failure over malformed fallback data. Rejected
+	// credentials still require the administrator's attention.
+	if f.err != nil && errors.Is(err, ErrUnusableAnswer) {
+		return f.err
 	}
 	if errors.Is(err, ErrRateLimited) || errors.Is(err, ErrUnavailable) {
 		if f.err == nil || errors.Is(err, ErrRateLimited) {
@@ -189,6 +195,9 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 			fetched, err := c.fetchAniList(ctx, alIDs, cfg.UseMAL() && mapping.Primary().MALID > 0 && !cfg.PreferRetries)
 			if err := failure.recordOrReturn(ctx, err); err != nil {
 				return nil, err
+			}
+			if cfg.PreferRetries && failure.err != nil {
+				return nil, failure.err
 			}
 			primary = fetched[mapping.Primary().AniListID]
 			for _, id := range alIDs {
