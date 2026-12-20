@@ -93,3 +93,11 @@ type Result struct {
 	Videos           []Video
 	PosterURL        string
 }
+
+func (r *Result) hasMetadata() bool {
+	return r.OriginalTitle != "" || len(r.TitleAliases) > 0 || r.Overview != "" ||
+		r.Year > 0 || r.ReleaseDate != "" || r.FirstAirDate != "" || r.LastAirDate != "" ||
+		r.Runtime > 0 || r.OriginalLanguage != "" || len(r.Genres) > 0 ||
+		len(r.Studios) > 0 || len(r.Keywords) > 0 || r.ShowStatus != "" ||
+		len(r.RatingSources) > 0 || len(r.People) > 0 || len(r.Videos) > 0 || r.PosterURL != ""
+}

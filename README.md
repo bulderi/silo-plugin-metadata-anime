@@ -121,8 +121,14 @@ amd64, and FreeBSD arm64, and signed with GitHub build provenance attestations.
 
 ### Failure and gRPC status mapping
 
-An unknown or non-anime title returns an empty response with `OK`. Upstream
-failures map to gRPC statuses so Silo's bulk enrichment worker can distinguish
+An unknown or non-anime title returns an empty response with `OK`. If one
+source is unavailable or rate-limited, the plugin returns usable metadata or
+artwork from the other source with `OK`. When neither source contributes
+anything, the plugin reports the failure and gives rate limits priority over
+outages. Cancellation, rejected credentials, and unusable responses still
+return errors.
+
+Upstream failures map to gRPC statuses so Silo's bulk enrichment worker can distinguish
 a miss from a retryable problem:
 
 | Failure | gRPC Status |

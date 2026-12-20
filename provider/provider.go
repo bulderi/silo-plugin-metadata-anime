@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 )
@@ -104,6 +105,25 @@ func (c *Client) Config() Config {
 	return c.cfg
 }
 
+// A transient failure only matters if neither source contributes usable data.
+// Keep rate limits visible to the bulk worker when both sources fail.
+type sourceFailures struct {
+	retry error
+}
+
+func (f *sourceFailures) check(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, ErrRateLimited) || errors.Is(err, ErrUnavailable) {
+		if f.retry == nil || errors.Is(err, ErrRateLimited) {
+			f.retry = err
+		}
+		return nil
+	}
+	return err
+}
+
 // GetMetadata enriches one movie or series already identified by TVDB/TMDB/IMDb.
 // Non-anime titles return (nil, nil) directly from the in-memory ID index with
 // zero outbound API calls.
@@ -126,12 +146,13 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 		return nil, nil
 	}
 
+	var failures sourceFailures
 	var orderedAniList []*AniListMedia
 	if cfg.EnableAniList {
 		alIDs := mapping.AniListIDs()
 		if len(alIDs) > 0 {
 			fetched, err := c.anilist.FetchMany(ctx, alIDs)
-			if err != nil {
+			if err := failures.check(ctx, err); err != nil {
 				return nil, err
 			}
 			for _, id := range alIDs {
@@ -150,7 +171,7 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 		}
 		if malID > 0 {
 			fetched, err := c.mal.Fetch(ctx, malID, cfg.MALClientID)
-			if err != nil {
+			if err := failures.check(ctx, err); err != nil {
 				return nil, err
 			}
 			malMedia = fetched
@@ -158,10 +179,14 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 	}
 
 	if len(orderedAniList) == 0 && malMedia == nil {
-		return nil, nil
+		return nil, failures.retry
 	}
 
-	return buildResult(kind, orderedAniList, malMedia, cfg), nil
+	result := buildResult(kind, orderedAniList, malMedia, cfg)
+	if failures.retry != nil && !result.hasMetadata() {
+		return nil, failures.retry
+	}
+	return result, nil
 }
 
 // GetImages returns high-resolution AniList (and optional MAL) artwork for an
@@ -185,6 +210,7 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 		return nil, nil
 	}
 
+	var failures sourceFailures
 	seenURL := make(map[string]struct{})
 	var images []Image
 	addImage := func(img Image) {
@@ -209,7 +235,7 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 	if cfg.EnableAniList {
 		if alIDs := mapping.AniListIDs(); len(alIDs) > 0 {
 			fetched, err := c.anilist.FetchMany(ctx, alIDs)
-			if err != nil {
+			if err := failures.check(ctx, err); err != nil {
 				return nil, err
 			}
 			seasonByID := mapping.SeasonMap()
@@ -258,7 +284,7 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 		}
 		if malID > 0 {
 			m, err := c.mal.Fetch(ctx, malID, cfg.MALClientID)
-			if err != nil {
+			if err := failures.check(ctx, err); err != nil {
 				return nil, err
 			}
 			if m != nil && m.PosterURL != "" {
@@ -267,5 +293,8 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 		}
 	}
 
+	if len(images) == 0 {
+		return nil, failures.retry
+	}
 	return images, nil
 }
