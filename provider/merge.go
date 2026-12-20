@@ -17,14 +17,12 @@ var (
 	multiNewlineR = regexp.MustCompile(`\n{3,}`)
 )
 
-func buildResult(kind contentKind, alMedia []*AniListMedia, malMedia *MALMedia, cfg Config) *Result {
+func buildResult(kind contentKind, primary *AniListMedia, alMedia []*AniListMedia, malMedia *MALMedia, cfg Config) *Result {
 	res := &Result{
 		RatingSources: make(map[string]RatingSource, 2),
 	}
 
-	if len(alMedia) > 0 {
-		primary := alMedia[0]
-
+	if primary != nil {
 		res.OriginalTitle = firstNonEmpty(primary.Title.Native, primary.Title.Romaji)
 		nativeLang := languageForCountry(normalizeCountryCode(primary.CountryOfOrigin))
 		res.OriginalLanguage = nativeLang
@@ -40,16 +38,27 @@ func buildResult(kind contentKind, alMedia []*AniListMedia, malMedia *MALMedia, 
 				res.Runtime = primary.Duration
 			}
 		} else {
-			res.FirstAirDate = earliestStartDate(alMedia)
+			res.FirstAirDate = primary.StartDate.FormatISO()
+		}
+
+		res.Genres = cleanStringList(primary.Genres)
+
+		if cfg.IncludePeople {
+			res.People = collectAniListPeople(primary)
+		}
+		if cfg.IncludeArtwork {
+			res.PosterURL = ValidHTTPSURL(primary.BestCoverURL())
+		}
+	}
+
+	if len(alMedia) > 0 {
+		if kind == contentKindSeries {
 			res.ShowStatus = aggregateSeriesStatus(alMedia)
 			if res.ShowStatus == "Ended" {
 				res.LastAirDate = latestEndDate(alMedia)
 			}
 		}
-
-		res.Genres = cleanStringList(primary.Genres)
-
-		if score, votes := aggregateAniListRating(alMedia, cfg.MultiSeasonRating); score > 0 {
+		if score, votes := aggregateAniListRating(primary, alMedia, cfg.MultiSeasonRating); score > 0 {
 			res.RatingSources[RatingSourceAniList] = RatingSource{
 				Score: score,
 				Votes: votes,
@@ -60,15 +69,6 @@ func buildResult(kind contentKind, alMedia []*AniListMedia, malMedia *MALMedia, 
 		}
 		if cfg.IncludeTags && cfg.MaxTags > 0 {
 			res.Keywords = collectAniListTags(alMedia, cfg.MinTagRank, cfg.HideSpoilerTags, cfg.MaxTags)
-		}
-		if cfg.IncludePeople {
-			res.People = collectAniListPeople(primary)
-		}
-		if cfg.IncludeTrailers {
-			res.Videos = collectAniListVideos(alMedia)
-		}
-		if cfg.IncludeArtwork {
-			res.PosterURL = ValidHTTPSURL(primary.BestCoverURL())
 		}
 	}
 
@@ -124,21 +124,14 @@ func buildResult(kind contentKind, alMedia []*AniListMedia, malMedia *MALMedia, 
 		if cfg.IncludeStudios && len(res.Studios) == 0 {
 			res.Studios = cleanStringList(malMedia.Studios)
 		}
-		if cfg.IncludeTrailers && len(res.Videos) == 0 && malMedia.TrailerYouTube != "" {
-			res.Videos = []Video{{
-				ProviderKey: fmt.Sprintf("mal:%d:%s", malMedia.ID, malMedia.TrailerYouTube),
-				Kind:        "trailer",
-				Site:        "youtube",
-				SiteKey:     malMedia.TrailerYouTube,
-				Name:        "Official Trailer",
-				IsOfficial:  true,
-			}}
-		}
 		if cfg.IncludeArtwork && res.PosterURL == "" {
 			res.PosterURL = ValidHTTPSURL(malMedia.PosterURL)
 		}
 	}
 
+	if cfg.IncludeTrailers {
+		res.Videos = collectVideos(primary, alMedia, malMedia)
+	}
 	if len(res.RatingSources) == 0 {
 		res.RatingSources = nil
 	}
@@ -150,11 +143,14 @@ func buildResult(kind contentKind, alMedia []*AniListMedia, malMedia *MALMedia, 
 // stats.scoreDistribution, weighting uses only those vote counts so popularity
 // numbers (a different scale) are never mixed with votes. When no season has
 // vote counts, it falls back to Popularity (or equal weights).
-func aggregateAniListRating(entries []*AniListMedia, mode string) (float64, int64) {
+func aggregateAniListRating(primary *AniListMedia, entries []*AniListMedia, mode string) (float64, int64) {
 	if len(entries) == 0 {
 		return 0, 0
 	}
-	if mode == MultiSeasonFirstSeason || len(entries) == 1 {
+	if mode == MultiSeasonFirstSeason {
+		return primary.Score(), primary.VoteCount()
+	}
+	if len(entries) == 1 {
 		return entries[0].Score(), entries[0].VoteCount()
 	}
 
@@ -384,16 +380,35 @@ func mapAniListStaffRole(role string) string {
 	}
 }
 
-func collectAniListVideos(entries []*AniListMedia) []Video {
+func aniListTrailer(m *AniListMedia) (string, string) {
+	if m == nil || m.Trailer == nil {
+		return "", ""
+	}
+	site := strings.ToLower(strings.TrimSpace(m.Trailer.Site))
+	if site != "youtube" && site != "dailymotion" {
+		return "", ""
+	}
+	return site, strings.TrimSpace(m.Trailer.ID)
+}
+
+func collectVideos(primary *AniListMedia, entries []*AniListMedia, mal *MALMedia) []Video {
 	var out []Video
 	seen := make(map[string]struct{})
+	// Only a usable primary trailer takes precedence over MAL.
+	if _, key := aniListTrailer(primary); key == "" && mal != nil && mal.TrailerYouTube != "" {
+		out = append(out, Video{
+			ProviderKey: fmt.Sprintf("mal:%d:%s", mal.ID, mal.TrailerYouTube),
+			Kind:        "trailer",
+			Site:        "youtube",
+			SiteKey:     mal.TrailerYouTube,
+			Name:        "Official Trailer",
+			IsOfficial:  true,
+		})
+		seen["youtube|"+mal.TrailerYouTube] = struct{}{}
+	}
 	for _, m := range entries {
-		if m.Trailer == nil {
-			continue
-		}
-		site := strings.ToLower(strings.TrimSpace(m.Trailer.Site))
-		key := strings.TrimSpace(m.Trailer.ID)
-		if key == "" || (site != "youtube" && site != "dailymotion") {
+		site, key := aniListTrailer(m)
+		if key == "" {
 			continue
 		}
 		dedup := site + "|" + key
@@ -402,8 +417,12 @@ func collectAniListVideos(entries []*AniListMedia) []Video {
 		}
 		seen[dedup] = struct{}{}
 		name := "Official Trailer"
-		if title := firstNonEmpty(m.Title.English, m.Title.Romaji); title != "" && len(entries) > 1 {
-			name = title + " - Trailer"
+		if m != primary || len(entries) > 1 {
+			if title := firstNonEmpty(m.Title.English, m.Title.Romaji, m.Title.Native); title != "" {
+				name = title + " - Trailer"
+			} else if m != primary {
+				name = "Season Trailer"
+			}
 		}
 		out = append(out, Video{
 			ProviderKey: fmt.Sprintf("anilist:%d:%s", m.ID, key),
@@ -425,17 +444,6 @@ func firstYear(m *AniListMedia) int {
 		return m.SeasonYear
 	}
 	return 0
-}
-
-func earliestStartDate(entries []*AniListMedia) string {
-	best := ""
-	for _, m := range entries {
-		d := m.StartDate.FormatISO()
-		if d != "" && (best == "" || d < best) {
-			best = d
-		}
-	}
-	return best
 }
 
 func latestEndDate(entries []*AniListMedia) string {

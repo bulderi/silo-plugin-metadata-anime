@@ -79,7 +79,7 @@ func FuzzDecodeAniListBatchResponse(f *testing.F) {
 		}
 
 		for _, kind := range []contentKind{contentKindSeries, contentKindMovie} {
-			res := buildResult(kind, ordered, nil, cfg)
+			res := buildResult(kind, ordered[0], ordered, nil, cfg)
 			if r, ok := res.RatingSources[RatingSourceAniList]; ok {
 				if math.IsNaN(r.Score) || math.IsInf(r.Score, 0) || r.Score <= 0 || r.Score > 100 {
 					t.Fatalf("AniList score out of (0, 100]: %v", r.Score)
@@ -120,7 +120,7 @@ func FuzzDecodeMALAndJikanResponses(f *testing.F) {
 			t.Fatalf("invalid EndDate length: %q", m.EndDate)
 		}
 		for _, kind := range []contentKind{contentKindMovie, contentKindSeries} {
-			res := buildResult(kind, nil, m, cfg)
+			res := buildResult(kind, nil, nil, m, cfg)
 			if r, ok := res.RatingSources[RatingSourceMyAnimeList]; ok {
 				if math.IsNaN(r.Score) || math.IsInf(r.Score, 0) || r.Score <= 0 || r.Score > 100 {
 					t.Fatalf("MAL score out of (0, 100]: %v", r.Score)
