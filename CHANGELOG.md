@@ -3,6 +3,19 @@
 Notable changes to Anime Metadata (AniList & MAL) for Silo. Versions follow
 `version` in `manifest.json`, and each release is tagged `v<version>`.
 
+## 1.1.2 — 2026-12-23
+
+- Limited how much memory and processing time a faulty or manipulated answer
+  from AniList, MyAnimeList or the anime ID map can use.
+- Keep the previous anime ID map when a new download has no usable IDs, instead
+  of treating every anime as unknown.
+- Dropped trailer keys that are not video IDs, dates that do not exist, and NUL
+  characters. The last two could keep Silo from saving a title.
+- Shortened upstream text in errors and logs.
+- Made the cache directory private on installations that started with 0.1.0.
+  Without a home directory, the plugin no longer uses a temporary cache
+  directory that another user controls.
+
 ## 1.1.1 — 2026-12-23
 
 - Library refreshes now combine waiting titles into shared AniList requests
