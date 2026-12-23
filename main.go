@@ -47,7 +47,7 @@ func (s *metadataServer) Search(context.Context, *pluginv1.SearchMetadataRequest
 
 func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetadataRequest) (*pluginv1.GetMetadataResponse, error) {
 	result, err := s.client.GetMetadata(ctx, provider.Request{
-		ExternalIDs: stringMapFromStruct(req.GetProviderIds()),
+		ExternalIDs: externalIDs(req.GetProviderIds()),
 		ContentType: req.GetItemType(),
 	})
 	if err != nil {
@@ -71,7 +71,7 @@ func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesR
 		season = &v
 	}
 	images, err := s.client.GetImages(ctx, provider.ImageRequest{
-		ExternalIDs:  stringMapFromStruct(req.GetProviderIds()),
+		ExternalIDs:  externalIDs(req.GetProviderIds()),
 		ContentType:  req.GetItemType(),
 		SeasonNumber: season,
 	})
@@ -331,19 +331,15 @@ func ratingsStruct(sources map[string]provider.RatingSource) (*structpb.Struct, 
 	return structpb.NewStruct(map[string]any{"sources": perSource})
 }
 
-func stringMapFromStruct(value *structpb.Struct) map[string]string {
-	result := make(map[string]string)
-	if value == nil {
-		return result
-	}
-	for key, raw := range value.AsMap() {
-		text, ok := raw.(string)
-		if !ok || text == "" {
-			continue
+// externalIDs returns the nonempty string values with normalized keys.
+func externalIDs(value *structpb.Struct) map[string]string {
+	ids := make(map[string]string, len(value.GetFields()))
+	for key, raw := range value.GetFields() {
+		if id := strings.TrimSpace(raw.GetStringValue()); id != "" {
+			ids[strings.ToLower(strings.TrimSpace(key))] = id
 		}
-		result[key] = text
 	}
-	return result
+	return ids
 }
 
 func clampInt32(n int) int32 {

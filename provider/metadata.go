@@ -18,7 +18,7 @@ func RatingSourceKeys() []string {
 // Request is one enrichment lookup for a movie or series already identified by
 // a primary metadata provider such as TVDB or TMDB.
 type Request struct {
-	ExternalIDs map[string]string
+	ExternalIDs map[string]string // keys "tvdb", "tmdb" and "imdb"
 	ContentType string // "movie" or "series"
 }
 

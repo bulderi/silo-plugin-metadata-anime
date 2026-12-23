@@ -569,15 +569,3 @@ func firstNonEmpty(values ...string) string {
 	}
 	return ""
 }
-
-func normalizeExternalIDs(in map[string]string) map[string]string {
-	out := make(map[string]string, len(in))
-	for k, v := range in {
-		nk := strings.ToLower(strings.TrimSpace(k))
-		nv := strings.TrimSpace(v)
-		if nk != "" && nv != "" {
-			out[nk] = nv
-		}
-	}
-	return out
-}

@@ -178,7 +178,7 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 		return nil, nil
 	}
 
-	mapping, err := c.mapper.Lookup(ctx, kind, normalizeExternalIDs(req.ExternalIDs))
+	mapping, err := c.mapper.Lookup(ctx, kind, req.ExternalIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -247,7 +247,7 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 		return nil, nil
 	}
 
-	mapping, err := c.mapper.Lookup(ctx, kind, normalizeExternalIDs(req.ExternalIDs))
+	mapping, err := c.mapper.Lookup(ctx, kind, req.ExternalIDs)
 	if err != nil {
 		return nil, err
 	}

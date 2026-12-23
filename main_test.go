@@ -53,7 +53,7 @@ const testMainFribbJSON = `[
   }
 ]`
 
-func mustStruct(t *testing.T, value map[string]any) *structpb.Struct {
+func mustStruct(t testing.TB, value map[string]any) *structpb.Struct {
 	t.Helper()
 	result, err := structpb.NewStruct(value)
 	if err != nil {
@@ -62,7 +62,7 @@ func mustStruct(t *testing.T, value map[string]any) *structpb.Struct {
 	return result
 }
 
-func newTestMetadataServer(t *testing.T, anilistStatus int, anilistBody string, malStatus int, malBody string) (*metadataServer, *atomic.Int32, *atomic.Int32) {
+func newTestMetadataServer(t testing.TB, anilistStatus int, anilistBody string, malStatus int, malBody string) (*metadataServer, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
 
 	mapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
