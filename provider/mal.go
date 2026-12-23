@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -240,7 +239,7 @@ func decodeMALOfficialResponse(body []byte) (*MALMedia, error) {
 		Genres          []malNamedItem `json:"genres"`
 		Studios         []malNamedItem `json:"studios"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := unmarshalAnswer(body, &raw); err != nil {
 		return nil, err
 	}
 
@@ -313,7 +312,7 @@ func decodeJikanResponse(body []byte) (*MALMedia, error) {
 			Studios []malNamedItem `json:"studios"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &envelope); err != nil {
+	if err := unmarshalAnswer(body, &envelope); err != nil {
 		return nil, err
 	}
 	d := envelope.Data

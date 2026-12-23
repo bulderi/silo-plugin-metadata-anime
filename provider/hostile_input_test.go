@@ -310,3 +310,27 @@ func TestResponseLimitFollowsRequestedTitles(t *testing.T) {
 		}
 	}
 }
+
+// PostgreSQL rejects NUL in text, so passing one on would make Silo fail to
+// save the title, including what other providers contributed.
+func TestAnswersCannotContainNUL(t *testing.T) {
+	t.Parallel()
+	const title = `"a\u0000b \\u0000"`
+	media, _, err := decodeAniListBatchResponse([]byte(`{"data":{"Page":{"media":[{"id":1,"title":{"romaji":` + title + `}}]}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jikan, err := decodeJikanResponse([]byte(`{"data":{"mal_id":1,"title":` + title + `}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	official, err := decodeMALOfficialResponse([]byte(`{"id":1,"title":` + title + `}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for source, got := range map[string]string{"AniList": media[1].Title.Romaji, "Jikan": jikan.Title, "MAL": official.Title} {
+		if strings.ContainsRune(got, 0) || !strings.HasPrefix(got, "a\ufffdb ") {
+			t.Errorf("%s title = %q, want the NUL replaced", source, got)
+		}
+	}
+}

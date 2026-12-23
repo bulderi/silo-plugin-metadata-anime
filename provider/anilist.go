@@ -564,7 +564,7 @@ func decodeAniListBatchResponse(body []byte) (map[int]*AniListMedia, []anilistGr
 		} `json:"data"`
 		Errors []anilistGraphQLError `json:"errors"`
 	}
-	if err := json.Unmarshal(body, &decoded); err != nil {
+	if err := unmarshalAnswer(body, &decoded); err != nil {
 		return nil, nil, fmt.Errorf("%w: decode AniList JSON: %w", ErrUnusableAnswer, err)
 	}
 	if len(decoded.Errors) > 0 {

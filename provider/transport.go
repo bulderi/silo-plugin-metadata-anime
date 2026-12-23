@@ -1,7 +1,9 @@
 package provider
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -148,4 +150,10 @@ func maintenancePage(body []byte) bool {
 	}
 	page := strings.ToLower(string(body))
 	return strings.Contains(page, "maintenance") || strings.Contains(page, "service unavailable")
+}
+
+// unmarshalAnswer decodes an upstream answer. It replaces NUL characters,
+// which PostgreSQL rejects: one would keep Silo from saving the title at all.
+func unmarshalAnswer(body []byte, v any) error {
+	return json.Unmarshal(bytes.ReplaceAll(body, []byte(`\u0000`), []byte(`\ufffd`)), v)
 }
