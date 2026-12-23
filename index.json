@@ -3,7 +3,7 @@
     {
       "manifest": {
         "plugin_id": "bulderi.anime-metadata",
-        "version": "1.1.1",
+        "version": "1.1.2",
         "silo_api_version": "v1",
         "supported_platforms": [
           {
@@ -204,30 +204,30 @@
         }
       },
       "repo_url": "https://github.com/bulderi/silo-plugin-metadata-anime",
-      "checksums_url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v1.1.1/checksums.txt",
+      "checksums_url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v1.1.2/checksums.txt",
       "binaries": {
         "darwin/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v1.1.1/plugin-darwin-arm64",
-          "checksum": "6af32c41fd15e07a72453bc6bf2ab35f357d8b99429f09b5fbfd9e2bbe64aed3"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v1.1.2/plugin-darwin-arm64",
+          "checksum": "7aa492f4720b600fea2b25f23ea589c97bda79784a80ed3fc90ca5972c7ca50b"
         },
         "freebsd/amd64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v1.1.1/plugin-freebsd-amd64",
-          "checksum": "b47087b3d2a47d9fafd8a1663a908cbe89f5fb905dd76f5f10ab88c026c39763"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v1.1.2/plugin-freebsd-amd64",
+          "checksum": "37cccf484379dc8f12541a4427041ecd3ec2dfe188cd0cc3149f906f619c2969"
         },
         "freebsd/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v1.1.1/plugin-freebsd-arm64",
-          "checksum": "617f301e2b4d27ee02f7c6b1872280e939b26059113b7b92c99f6487b7d169b3"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v1.1.2/plugin-freebsd-arm64",
+          "checksum": "9c802582cf208070813d6b355b14d64125f50f8aabc281a8649abcbf9cf19d38"
         },
         "linux/amd64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v1.1.1/plugin-linux-amd64",
-          "checksum": "408d998749ddbfe2c259e65044800d536d7971024e9edfcda8fa96734841063d"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v1.1.2/plugin-linux-amd64",
+          "checksum": "f5518b79d9c10f197f86af56a9d1424b19d1d4820bfbcda1582cf5b64d3f578b"
         },
         "linux/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v1.1.1/plugin-linux-arm64",
-          "checksum": "c99c504283b2b5b61f484460733e508bc8578ee9db012e8d60fbecd79ac3cee0"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v1.1.2/plugin-linux-arm64",
+          "checksum": "9b07b07c34f807e7b439452e4ca9a74ff0701a5fd6519545073f38ff41e3edbb"
         }
       },
-      "bundle_url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v1.1.1/plugin.sigstore.json"
+      "bundle_url": "https://github.com/bulderi/silo-plugin-metadata-anime/releases/download/v1.1.2/plugin.sigstore.json"
     }
   ]
 }
