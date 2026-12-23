@@ -19,7 +19,8 @@ const (
 	// DefaultAniListURL is AniList's public GraphQL v2 endpoint (no API key needed).
 	DefaultAniListURL = "https://graphql.anilist.co"
 
-	anilistBatchWindow  = 200 * time.Millisecond
+	anilistBatchWindow  = 200 * time.Millisecond // longest wait for more IDs
+	anilistBatchQuiet   = 25 * time.Millisecond  // send once no ID has arrived for this long
 	anilistMaxBatchSize = 50
 	anilistCacheTTL     = 30 * time.Minute
 	anilistMaxCacheSize = 2000
@@ -236,15 +237,19 @@ type AniListStaff struct {
 	} `json:"edges"`
 }
 
-type anilistAnswer struct {
+// anilistCall is one AniList ID on its way. Every caller asking for the ID
+// shares the call until its batch has answered.
+type anilistCall struct {
+	done  chan struct{} // closed once media and err are set
 	media *AniListMedia
 	err   error
 }
 
 type anilistBatch struct {
-	ids     []int
-	waiters map[int][]chan anilistAnswer
-	timer   *time.Timer
+	ids      []int
+	deadline time.Time // latest start, however many IDs keep arriving
+	timer    *time.Timer
+	started  bool
 }
 
 // AniListClient fetches anime metadata from AniList GraphQL in coalesced
@@ -265,7 +270,8 @@ type AniListClient struct {
 	mu            sync.Mutex
 	knownLimit    int
 	cooldownUntil time.Time
-	queue         *anilistBatch
+	calls         map[int]*anilistCall
+	open          *anilistBatch // accepts more IDs until it is sent
 }
 
 // AniListOption configures an AniListClient.
@@ -353,6 +359,7 @@ func NewAniListClient(opts ...AniListOption) *AniListClient {
 		gate:        pauseGate{label: "anilist"},
 		cache:       newTTLCache[int, *AniListMedia](anilistCacheTTL, anilistMaxCacheSize),
 		knownLimit:  anilistDefaultPerMin,
+		calls:       make(map[int]*anilistCall),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -369,126 +376,125 @@ func (c *AniListClient) FetchMany(ctx context.Context, ids []int) (map[int]*AniL
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out := make(map[int]*AniListMedia, len(ids))
-	var missing []int
-	seen := make(map[int]struct{}, len(ids))
-	now := c.now()
-
-	for _, id := range ids {
-		if id <= 0 {
-			continue
-		}
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		if media, ok := c.cache.get(id, now); ok {
-			if media != nil {
-				out[id] = media
-			}
-			continue
-		}
-		missing = append(missing, id)
-	}
-
-	if len(missing) == 0 {
-		return out, nil
-	}
-
-	if err := c.gate.check(now); err != nil {
+	out, calls, err := c.join(ids)
+	if err != nil {
 		return nil, err
 	}
-
-	waiters := make(map[int]<-chan anilistAnswer, len(missing))
-	for _, id := range missing {
-		waiters[id] = c.enqueue(id)
-	}
-
-	var firstErr error
-	for id, ch := range waiters {
+	for id, call := range calls {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case ans := <-ch:
-			if ans.err != nil {
-				if firstErr == nil {
-					firstErr = ans.err
-				}
-				continue
-			}
-			if ans.media != nil {
-				out[id] = ans.media
-			}
+		case <-call.done:
 		}
-	}
-	if firstErr != nil {
-		return nil, firstErr
+		if call.err != nil {
+			return nil, call.err
+		}
+		if call.media != nil {
+			out[id] = call.media
+		}
 	}
 	return out, nil
 }
 
-func (c *AniListClient) enqueue(id int) <-chan anilistAnswer {
-	ch := make(chan anilistAnswer, 1)
+// join returns the cached media and a call for every ID that is not cached.
+func (c *AniListClient) join(ids []int) (map[int]*AniListMedia, map[int]*anilistCall, error) {
+	now := c.now()
+	cached := make(map[int]*AniListMedia, len(ids))
+	var missing []int
 
+	// Answered calls move to the cache under the same lock, so an ID is always
+	// found in one place or the other.
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	q := c.queue
-	if q == nil {
-		q = &anilistBatch{waiters: make(map[int][]chan anilistAnswer)}
-		c.queue = q
-		q.timer = time.AfterFunc(c.batchWindow, func() { c.flush(q) })
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if media, ok := c.cache.get(id, now); !ok {
+			missing = append(missing, id)
+		} else if media != nil {
+			cached[id] = media
+		}
 	}
-	if _, queued := q.waiters[id]; !queued {
-		q.ids = append(q.ids, id)
+	if len(missing) == 0 {
+		return cached, nil, nil
 	}
-	q.waiters[id] = append(q.waiters[id], ch)
-
-	if len(q.ids) >= anilistMaxBatchSize {
-		q.timer.Stop()
-		c.queue = nil
-		go c.runBatch(q)
+	if err := c.gate.check(now); err != nil {
+		return nil, nil, err
 	}
-	return ch
+	calls := make(map[int]*anilistCall, len(missing))
+	for _, id := range missing {
+		calls[id] = c.enqueueLocked(id)
+	}
+	return cached, calls, nil
 }
 
-func (c *AniListClient) flush(q *anilistBatch) {
+func (c *AniListClient) enqueueLocked(id int) *anilistCall {
+	if call := c.calls[id]; call != nil {
+		return call
+	}
+	call := &anilistCall{done: make(chan struct{})}
+	c.calls[id] = call
+
+	b := c.open
+	if b == nil {
+		b = &anilistBatch{deadline: time.Now().Add(c.batchWindow)}
+		b.timer = time.AfterFunc(c.batchWindow, func() { c.runBatch(b) })
+		c.open = b
+	}
+	b.ids = append(b.ids, id)
+	wait := min(anilistBatchQuiet, time.Until(b.deadline))
+	if len(b.ids) >= anilistMaxBatchSize {
+		c.open = nil
+		wait = 0
+	}
+	if !b.started {
+		b.timer.Reset(wait)
+	}
+	return call
+}
+
+// runBatch waits for the rate limiter and sends the batch. The batch keeps
+// accepting IDs while it waits, so a busy library refresh shares requests
+// instead of queueing one per title.
+func (c *AniListClient) runBatch(b *anilistBatch) {
 	c.mu.Lock()
-	if c.queue != q {
+	if b.started { // Reset raced with a timer that had already fired.
 		c.mu.Unlock()
 		return
 	}
-	c.queue = nil
+	b.started = true
 	c.mu.Unlock()
 
-	c.runBatch(q)
-}
-
-func (c *AniListClient) runBatch(b *anilistBatch) {
 	ctx, cancel := context.WithTimeout(context.Background(), c.batchBudget)
 	defer cancel()
+	err := c.waitTurn(ctx)
 
-	found, err := c.fetchBatch(ctx, b.ids)
-	if err != nil {
-		for _, chs := range b.waiters {
-			for _, ch := range chs {
-				ch <- anilistAnswer{err: err}
-			}
-		}
-		return
+	c.mu.Lock()
+	if c.open == b {
+		c.open = nil
+	}
+	c.mu.Unlock()
+
+	var found map[int]*AniListMedia
+	if err == nil {
+		found, err = c.fetchBatch(ctx, b.ids)
 	}
 
-	toCache := make(map[int]*AniListMedia, len(b.ids))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil {
+		answers := make(map[int]*AniListMedia, len(b.ids))
+		for _, id := range b.ids {
+			answers[id] = found[id]
+		}
+		c.cache.putBatch(answers, c.now())
+	}
 	for _, id := range b.ids {
-		toCache[id] = found[id]
-	}
-	c.cache.putBatch(toCache, c.now())
-
-	for id, chs := range b.waiters {
-		media := found[id]
-		for _, ch := range chs {
-			ch <- anilistAnswer{media: media}
-		}
+		call := c.calls[id]
+		delete(c.calls, id)
+		call.media, call.err = found[id], err
+		close(call.done)
 	}
 }
 
@@ -522,19 +528,20 @@ func (c *AniListClient) waitGateAndCooldown(ctx context.Context) error {
 	return c.gate.check(c.now())
 }
 
-func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*AniListMedia, error) {
+// waitTurn blocks until the next request may be sent.
+func (c *AniListClient) waitTurn(ctx context.Context) error {
 	if err := c.waitGateAndCooldown(ctx); err != nil {
-		return nil, err
+		return err
 	}
 	if err := c.limiter.Wait(ctx); err != nil {
-		return nil, fmt.Errorf("%w: %s", ErrRateLimited, err.Error())
+		return fmt.Errorf("%w: %s", ErrRateLimited, err.Error())
 	}
 	// Re-check pause and cooldown after waking from limiter.Wait so queued
 	// batches never fire into an active 429 pause or reset window.
-	if err := c.waitGateAndCooldown(ctx); err != nil {
-		return nil, err
-	}
+	return c.waitGateAndCooldown(ctx)
+}
 
+func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*AniListMedia, error) {
 	payload := struct {
 		Query     string         `json:"query"`
 		Variables map[string]any `json:"variables"`
