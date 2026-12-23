@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -157,14 +158,31 @@ func decodeMappingIndex(data []byte) *mappingIndex {
 	}
 }
 
-func defaultMappingCachePath() string {
+// defaultMappingCachePath returns the cache file and whether its directory is
+// in a location other local users can write to.
+func defaultMappingCachePath() (path string, shared bool) {
 	dir, err := os.UserCacheDir()
 	if err != nil || strings.TrimSpace(dir) == "" {
+		shared = true
 		dir = filepath.Join(os.TempDir(), fmt.Sprintf("silo-plugin-metadata-anime-%d", os.Getuid()))
 	} else {
 		dir = filepath.Join(dir, "silo-plugin-metadata-anime")
 	}
-	return filepath.Join(dir, "anime-map.bin")
+	return filepath.Join(dir, "anime-map.bin"), shared
+}
+
+// cacheDirTrusted reports whether the cache can be used. In a shared location
+// another user may have created the directory first to plant a map.
+func (m *IDMapper) cacheDirTrusted() bool {
+	if !m.cacheShared {
+		return true
+	}
+	info, err := os.Lstat(filepath.Dir(m.cachePath))
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0o022 != 0 {
+		return false
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(owner.Uid) == os.Getuid()
 }
 
 // currentIndex returns the loaded index, if any, and whether it can be used
@@ -236,7 +254,9 @@ func (m *IDMapper) ensureIndex(ctx context.Context) (*mappingIndex, error) {
 		return nil, err
 	}
 	if fresh == idx {
-		_ = os.Chtimes(m.cachePath, now, now) // Restarts within a day skip the request too.
+		if m.cacheDirTrusted() {
+			_ = os.Chtimes(m.cachePath, now, now) // Restarts within a day skip the request too.
+		}
 	} else {
 		m.saveDiskCache(fresh)
 	}
@@ -247,6 +267,9 @@ func (m *IDMapper) ensureIndex(ctx context.Context) (*mappingIndex, error) {
 // loadDiskCache returns the cached index and when it was last known to be
 // current, or nil if there is no usable cache.
 func (m *IDMapper) loadDiskCache() (*mappingIndex, time.Time) {
+	if !m.cacheDirTrusted() {
+		return nil, time.Time{}
+	}
 	info, err := os.Stat(m.cachePath)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > mappingMaxBytes {
 		return nil, time.Time{}
@@ -269,9 +292,10 @@ func (m *IDMapper) saveDiskCache(idx *mappingIndex) {
 		return
 	}
 	dir := filepath.Dir(m.cachePath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil || !m.cacheDirTrusted() {
 		return
 	}
+	_ = os.Chmod(dir, 0o700) //nolint:gosec // G302: a directory needs the execute bit. Version 0.1.0 created it as 0755.
 	tmp, err := os.CreateTemp(dir, ".anime-cache-*.tmp")
 	if err != nil {
 		return

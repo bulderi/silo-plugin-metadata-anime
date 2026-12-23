@@ -204,6 +204,8 @@ type IDMapper struct {
 	minEntries int
 	now        func() time.Time
 
+	cacheShared bool // cachePath is in a shared temporary directory
+
 	mu          sync.RWMutex
 	idx         *mappingIndex
 	loadedAt    time.Time
@@ -213,14 +215,16 @@ type IDMapper struct {
 }
 
 func newIDMapper(userAgent string, transport http.RoundTripper) *IDMapper {
+	cachePath, cacheShared := defaultMappingCachePath()
 	return &IDMapper{
-		sourceURL:  DefaultMappingURL,
-		httpClient: newConfinedHTTPClient(30*time.Second, transport),
-		userAgent:  userAgent,
-		cachePath:  defaultMappingCachePath(),
-		minEntries: mappingMinEntries,
-		now:        time.Now,
-		refreshing: make(chan struct{}, 1),
+		sourceURL:   DefaultMappingURL,
+		httpClient:  newConfinedHTTPClient(30*time.Second, transport),
+		userAgent:   userAgent,
+		cachePath:   cachePath,
+		minEntries:  mappingMinEntries,
+		now:         time.Now,
+		cacheShared: cacheShared,
+		refreshing:  make(chan struct{}, 1),
 	}
 }
 

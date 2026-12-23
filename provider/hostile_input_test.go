@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -115,5 +116,101 @@ func TestMappingWithoutUsableIDsKeepsPreviousCache(t *testing.T) {
 	}
 	if res, err := start(entries("anilist_id")).Lookup(t.Context(), "series", ids); err != nil || res.Primary().AniListID != 7 {
 		t.Fatalf("lookup with an empty cached index = %+v, %v", res, err)
+	}
+}
+
+// Without a home directory the cache moves to the shared temporary directory,
+// where another local user can create the plugin's directory first.
+func TestTempCacheIgnoresDirectoryOthersControl(t *testing.T) {
+	planted := func(t *testing.T, dir string) {
+		t.Helper()
+		record := newMappingRecord(MappedEntry{Type: mediaTypeTV, AniListID: 666})
+		key := numericKey(keyTVDB, "70001")
+		for i := range 8 {
+			record[i] = byte(key >> (56 - 8*i))
+		}
+		data := (&mappingIndex{entryCount: 1, records: record[:]}).encode()
+		if err := os.WriteFile(filepath.Join(dir, "anime-map.bin"), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	withDefaultCache := func(m *IDMapper) { m.cachePath, m.cacheShared = defaultMappingCachePath() }
+	for name, prepare := range map[string]func(t *testing.T, dir string){
+		"symlink": func(t *testing.T, dir string) {
+			target := t.TempDir()
+			planted(t, target)
+			if err := os.Symlink(target, dir); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"writable by others": func(t *testing.T, dir string) {
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			planted(t, dir)
+		},
+		"owned by another user": func(t *testing.T, dir string) {
+			if os.Getuid() != 0 {
+				t.Skip("changing the owner needs root")
+			}
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			planted(t, dir)
+			if err := os.Chown(dir, 12345, 12345); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("HOME", "")
+			t.Setenv("XDG_CACHE_HOME", "")
+			t.Setenv("TMPDIR", t.TempDir())
+			dir := filepath.Dir(newIDMapper("test", nil).cachePath)
+			prepare(t, dir)
+			planted, err := os.ReadFile(filepath.Join(dir, "anime-map.bin"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			mapper, _ := newTestMapper(t, testFribbJSON, withDefaultCache)
+			res, err := mapper.Lookup(t.Context(), "series", map[string]string{"tvdb": "70001"})
+			if err != nil || res.Primary().AniListID != 2001 {
+				t.Fatalf("lookup = %+v, %v; want the downloaded mapping", res, err)
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, "anime-map.bin")); err != nil || !bytes.Equal(got, planted) {
+				t.Fatalf("the plugin wrote to a directory others control (%v)", err)
+			}
+		})
+	}
+
+	t.Run("private directory is reused", func(t *testing.T) {
+		t.Setenv("HOME", "")
+		t.Setenv("XDG_CACHE_HOME", "")
+		t.Setenv("TMPDIR", t.TempDir())
+		for start, wantHits := range []int32{1, 0} {
+			mapper, hits := newTestMapper(t, testFribbJSON, withDefaultCache)
+			if _, err := mapper.Lookup(t.Context(), "series", map[string]string{"tvdb": "70001"}); err != nil || hits.Load() != wantHits {
+				t.Fatalf("start %d: %v after %d downloads, want %d", start, err, hits.Load(), wantHits)
+			}
+		}
+	})
+}
+
+func TestCacheDirectoryBecomesPrivate(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "cache")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mapper, _ := newTestMapper(t, testFribbJSON, WithMappingCachePath(filepath.Join(dir, "anime-map.bin")))
+	if _, err := mapper.Lookup(t.Context(), "movie", map[string]string{"tmdb": "90100"}); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("cache directory mode = %v, %v; want 0700", info.Mode(), err)
 	}
 }
