@@ -334,3 +334,16 @@ func TestAnswersCannotContainNUL(t *testing.T) {
 		}
 	}
 }
+
+// Silo stores a movie's release date in a date column.
+func TestAniListDateMustExist(t *testing.T) {
+	t.Parallel()
+	for date, want := range map[AniListDate]string{
+		{2024, 2, 29}: "2024-02-29", {2023, 2, 29}: "", {2024, 4, 31}: "", {2024, 12, 31}: "2024-12-31",
+		{2024, 13, 1}: "", {2024, 1, 0}: "", {0, 1, 1}: "", {10000, 1, 1}: "",
+	} {
+		if got := date.FormatISO(); got != want {
+			t.Errorf("%+v = %q, want %q", date, got, want)
+		}
+	}
+}

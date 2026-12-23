@@ -166,12 +166,16 @@ type AniListDate struct {
 	Day   int `json:"day"`
 }
 
-// FormatISO returns YYYY-MM-DD when all three parts are present, else "".
+// FormatISO returns YYYY-MM-DD when the parts form a real date, else "".
 func (d AniListDate) FormatISO() string {
-	if d.Year < 1 || d.Year > 9999 || d.Month < 1 || d.Month > 12 || d.Day < 1 || d.Day > 31 {
+	if d.Year < 1 {
 		return ""
 	}
-	return fmt.Sprintf("%04d-%02d-%02d", d.Year, d.Month, d.Day)
+	iso := fmt.Sprintf("%04d-%02d-%02d", d.Year, d.Month, d.Day)
+	if _, err := time.Parse(time.DateOnly, iso); err != nil {
+		return ""
+	}
+	return iso
 }
 
 type AniListStat struct {
