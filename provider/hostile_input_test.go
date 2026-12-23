@@ -214,3 +214,25 @@ func TestCacheDirectoryBecomesPrivate(t *testing.T) {
 		t.Fatalf("cache directory mode = %v, %v; want 0700", info.Mode(), err)
 	}
 }
+
+func TestTrailerKeysCannotAlterTheVideoURL(t *testing.T) {
+	t.Parallel()
+	for key, valid := range map[string]bool{
+		"dQw4w9WgXcQ": true, "LHtdKWJdif4\t": true, "x8-_abc": true,
+		"../redirect?q=https://evil.example": false, "abc&list=PL1": false, "abc?autoplay=1": false,
+		"abc#t": false, "a/b": false, `"><script>`: false, "%2e%2e": false, strings.Repeat("a", 200): false,
+	} {
+		media := &AniListMedia{ID: 1, Trailer: &AniListTrailer{ID: key, Site: "youtube"}}
+		mal := &MALMedia{ID: 2, TrailerYouTube: strings.TrimSpace(key)}
+		fallback := &MALMedia{ID: 2, TrailerYouTube: "fallback"}
+		if got := collectVideos(media, []*AniListMedia{media}, nil); (len(got) == 1) != valid {
+			t.Errorf("AniList trailer %q gave %+v, want accepted = %v", key, got, valid)
+		}
+		if got := collectVideos(nil, nil, mal); (len(got) == 1) != valid {
+			t.Errorf("MAL trailer %q gave %+v, want accepted = %v", key, got, valid)
+		}
+		if got := collectVideos(media, []*AniListMedia{media}, fallback); len(got) != 1 || (got[0].SiteKey == "fallback") == valid {
+			t.Errorf("trailer %q with a MAL fallback gave %+v", key, got)
+		}
+	}
+}

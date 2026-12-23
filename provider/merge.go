@@ -15,6 +15,9 @@ var (
 	htmlTagRe     = regexp.MustCompile(`<[^>]+>`)
 	multiSpaceRe  = regexp.MustCompile(`[ \t]+`)
 	multiNewlineR = regexp.MustCompile(`\n{3,}`)
+
+	// Silo appends the key to a YouTube address without escaping it.
+	videoKeyRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 )
 
 func buildResult(kind contentKind, primary *AniListMedia, alMedia []*AniListMedia, malMedia *MALMedia, cfg Config) *Result {
@@ -385,14 +388,22 @@ func aniListTrailer(m *AniListMedia) (string, string) {
 	if site != "youtube" && site != "dailymotion" {
 		return "", ""
 	}
-	return site, strings.TrimSpace(m.Trailer.ID)
+	return site, validVideoKey(m.Trailer.ID)
+}
+
+func validVideoKey(raw string) string {
+	key := strings.TrimSpace(raw)
+	if !videoKeyRe.MatchString(key) {
+		return ""
+	}
+	return key
 }
 
 func collectVideos(primary *AniListMedia, entries []*AniListMedia, mal *MALMedia) []Video {
 	var out []Video
 	seen := make(map[string]struct{})
 	// Only a usable primary trailer takes precedence over MAL.
-	if _, key := aniListTrailer(primary); key == "" && mal != nil && mal.TrailerYouTube != "" {
+	if _, key := aniListTrailer(primary); key == "" && mal != nil && validVideoKey(mal.TrailerYouTube) != "" {
 		out = append(out, Video{
 			ProviderKey: fmt.Sprintf("mal:%d:%s", mal.ID, mal.TrailerYouTube),
 			Kind:        "trailer",
