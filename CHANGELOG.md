@@ -3,6 +3,20 @@
 Notable changes to Anime Metadata (AniList & MAL) for Silo. Versions follow
 `version` in `manifest.json`, and each release is tagged `v<version>`.
 
+## 1.1.1 — 2026-12-23
+
+- Library refreshes now combine waiting titles into shared AniList requests
+  instead of queueing one request per title. In a simulation of 400 titles with
+  8 parallel lookups, requests fell from 390 to 58 and the time from 15 to just
+  over 2 minutes.
+- Fixed titles failing as rate-limited when many lookups ran in parallel.
+- Made the first lookup after a plugin start more than 100 times faster by
+  caching the anime ID map as a compact index. The first start after this
+  update downloads the map once.
+- Shortened the wait for a single title that is not cached by about 175 ms.
+- When the ID map cannot be downloaded, lookups already waiting for it share
+  that failure instead of each repeating the download.
+
 ## 1.1.0 — 2026-12-20
 
 - Keep useful metadata and artwork from AniList or MyAnimeList when the other
