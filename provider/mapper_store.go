@@ -328,16 +328,27 @@ func (m *IDMapper) fetchRemote(ctx context.Context, current *mappingIndex) (*map
 // IDs vary in shape: a number, a string or an array of either, and for TMDB
 // also an object such as {"tv": 19849} or {"movie": [128]}.
 type fribbRecord struct {
-	Type         string `json:"type"`
-	AniListID    int    `json:"anilist_id"`
-	MALID        int    `json:"mal_id"`
-	TVDBID       any    `json:"tvdb_id"`
-	TheMovieDBID any    `json:"themoviedb_id"`
-	IMDbID       any    `json:"imdb_id"`
+	Type         string   `json:"type"`
+	AniListID    int      `json:"anilist_id"`
+	MALID        int      `json:"mal_id"`
+	TVDBID       fribbIDs `json:"tvdb_id"`
+	TheMovieDBID fribbIDs `json:"themoviedb_id"`
+	IMDbID       fribbIDs `json:"imdb_id"`
 	Season       struct {
 		TVDB *int `json:"tvdb"`
 		TMDB *int `json:"tmdb"`
 	} `json:"season"`
+}
+
+type fribbIDs struct{ value any }
+
+// UnmarshalJSON checks the size first, because a long list takes far more
+// memory decoded than as text.
+func (ids *fribbIDs) UnmarshalJSON(raw []byte) error {
+	if len(raw) > mappingMaxIDBytes {
+		return errors.New("mapping entry lists too many IDs")
+	}
+	return json.Unmarshal(raw, &ids.value)
 }
 
 func parseFribbMapping(r io.Reader, minEntries int) (*mappingIndex, error) {
@@ -373,17 +384,20 @@ func parseFribbMapping(r io.Reader, minEntries int) (*mappingIndex, error) {
 			}
 		}
 
-		eachID(rec.TVDBID, func(id string) { add(numericKey(keyTVDB, id)) })
-		eachID(rec.IMDbID, func(id string) { add(imdbKey(id)) })
+		eachID(rec.TVDBID.value, func(id string) { add(numericKey(keyTVDB, id)) })
+		eachID(rec.IMDbID.value, func(id string) { add(imdbKey(id)) })
 		addTV := func(id string) { add(numericKey(keyTMDBTV, id)) }
 		addMovie := func(id string) { add(numericKey(keyTMDBMovie, id)) }
-		if byKind, ok := rec.TheMovieDBID.(map[string]any); ok {
+		if byKind, ok := rec.TheMovieDBID.value.(map[string]any); ok {
 			eachID(byKind["tv"], addTV)
 			eachID(byKind["movie"], addMovie)
 		} else if entry.Type == mediaTypeMovie {
-			eachID(rec.TheMovieDBID, addMovie)
+			eachID(rec.TheMovieDBID.value, addMovie)
 		} else {
-			eachID(rec.TheMovieDBID, addTV)
+			eachID(rec.TheMovieDBID.value, addTV)
+		}
+		if len(records) > mappingMaxRecords {
+			return nil, fmt.Errorf("mapping file has more than %d IDs", mappingMaxRecords)
 		}
 	}
 	if _, err := dec.Token(); err != nil { // the closing bracket

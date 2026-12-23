@@ -20,6 +20,8 @@ const (
 	mappingRefreshInterval = 24 * time.Hour
 	mappingRetryBackoff    = 5 * time.Minute
 	mappingMaxBytes        = 32 << 20            // 32 MiB defensive ceiling
+	mappingMaxRecords      = 1 << 20             // about 25,000 are in use; 22 MiB in memory and on disk
+	mappingMaxIDBytes      = 4 << 10             // one entry's IDs in one namespace; the longest are below 100 bytes
 	mappingMinEntries      = 5000                // reject truncated upstream files
 	maxSeriesEntries       = anilistMaxBatchSize // keep multi-season lookup within one 50-item AniList batch
 )

@@ -28,3 +28,26 @@ func TestAniListIgnoresMediaBeyondOneBatch(t *testing.T) {
 		t.Fatalf("decoding %d bytes allocated %d bytes, want at most %d", len(body), used, limit)
 	}
 }
+
+func TestMappingRejectsExcessiveIDs(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body  string
+		limit uint64
+	}{
+		"one entry": {
+			`[{"anilist_id":1,"tvdb_id":[1` + strings.Repeat(`,1`, 1_000_000) + `]}]`, 16 << 20,
+		},
+		"many entries": {
+			`[{}` + strings.Repeat(`,{"anilist_id":1,"tvdb_id":[1`+strings.Repeat(`,1`, 1_999)+`]}`, 600) + `]`, 512 << 20,
+		},
+	} {
+		used := allocated(func() {
+			if _, err := parseFribbMapping(strings.NewReader(tc.body), 1); err == nil {
+				t.Errorf("%s: accepted a mapping with more than a million IDs", name)
+			}
+		})
+		if used > tc.limit {
+			t.Errorf("%s: allocated %d bytes for a %d byte mapping, want at most %d", name, used, len(tc.body), tc.limit)
+		}
+	}
+}
