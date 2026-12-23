@@ -84,7 +84,7 @@ func TestMALClientRedactsClientIDInErrorsAndRejectsInvalidChars(t *testing.T) {
 		}))
 		defer redirSrv.Close()
 
-		client := NewMALClient(WithMALBaseURL(redirSrv.URL))
+		client := testMAL(WithMALBaseURL(redirSrv.URL))
 		_, err := client.Fetch(context.Background(), 1, secret)
 		if !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("Fetch redirect error = %v, want ErrUnavailable", err)
@@ -103,7 +103,7 @@ func TestMALClientRedactsClientIDInErrorsAndRejectsInvalidChars(t *testing.T) {
 		hc := &http.Client{
 			Transport: failingRoundTripper{err: errors.New("proxy rejected token " + secret)},
 		}
-		client := NewMALClient(
+		client := testMAL(
 			WithMALBaseURL("https://api.myanimelist.net/v2"),
 			WithMALHTTPClient(hc),
 		)
@@ -128,9 +128,8 @@ func TestMALClientRedactsClientIDInErrorsAndRejectsInvalidChars(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		client := NewMALClient(
+		client := testMAL(
 			WithMALBaseURL(srv.URL),
-			WithMALHTTPClient(srv.Client()),
 		)
 		for _, bad := range []string{"secret\r\nX-Evil: 1", "secret\x00tail", "secret\x7f"} {
 			_, err := client.Fetch(context.Background(), 1, bad)
@@ -157,9 +156,8 @@ func TestMALClientRedactsClientIDInErrorsAndRejectsInvalidChars(t *testing.T) {
 		defer srv.Close()
 
 		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-		client := NewMALClient(
+		client := testMAL(
 			WithMALBaseURL(srv.URL),
-			WithMALHTTPClient(srv.Client()),
 			WithMALClock(func() time.Time { return now }),
 		)
 		// Give the limiter a single burst token with a 1-hour refill interval and
@@ -277,9 +275,8 @@ func TestOversizedResponseBodiesRejected(t *testing.T) {
 	t.Run("AniList body over limit", func(t *testing.T) {
 		t.Parallel()
 		srv := newOversizedServer(t, anilistMaxBodyBytes+1024)
-		client := NewAniListClient(
+		client := testAniList(
 			WithAniListEndpoint(srv.URL),
-			WithAniListHTTPClient(srv.Client()),
 			WithAniListBatchWindow(5*time.Millisecond),
 		)
 		_, err := client.FetchMany(context.Background(), []int{1})
@@ -291,10 +288,9 @@ func TestOversizedResponseBodiesRejected(t *testing.T) {
 	t.Run("MAL and Jikan bodies over limit", func(t *testing.T) {
 		t.Parallel()
 		srv := newOversizedServer(t, malMaxBodyBytes+1024)
-		client := NewMALClient(
+		client := testMAL(
 			WithMALBaseURL(srv.URL),
 			WithJikanBaseURL(srv.URL),
-			WithMALHTTPClient(srv.Client()),
 		)
 		if _, err := client.Fetch(context.Background(), 1, "official-key"); !errors.Is(err, ErrUnusableAnswer) {
 			t.Fatalf("MAL official oversized error = %v, want ErrUnusableAnswer", err)
@@ -307,9 +303,8 @@ func TestOversizedResponseBodiesRejected(t *testing.T) {
 	t.Run("IDMapper body over limit", func(t *testing.T) {
 		t.Parallel()
 		srv := newOversizedServer(t, mappingMaxBytes+1024)
-		mapper := NewIDMapper(
+		mapper := testMapper(
 			WithMappingURL(srv.URL),
-			WithMappingHTTPClient(srv.Client()),
 			WithMappingCachePath(""),
 			WithMappingMinEntries(1),
 		)
@@ -359,9 +354,8 @@ func TestParseRetryAfterAndRateLimitResetBounds(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewAniListClient(
+	client := testAniList(
 		WithAniListEndpoint(srv.URL),
-		WithAniListHTTPClient(srv.Client()),
 		WithAniListBatchWindow(5*time.Millisecond),
 		WithAniListClock(func() time.Time {
 			mu.Lock()

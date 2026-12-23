@@ -6,11 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 	"unicode/utf8"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -62,51 +63,56 @@ func mustStruct(t testing.TB, value map[string]any) *structpb.Struct {
 	return result
 }
 
+// TestMain keeps the ID map cache out of the real cache directory.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "anime-metadata-test-")
+	if err != nil {
+		panic(err)
+	}
+	for _, name := range []string{"HOME", "XDG_CACHE_HOME"} {
+		if err := os.Setenv(name, dir); err != nil {
+			panic(err)
+		}
+	}
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// fakeUpstreams answers requests by host without opening any connection.
+type fakeUpstreams map[string]http.Handler
+
+func (f fakeUpstreams) RoundTrip(r *http.Request) (*http.Response, error) {
+	h, ok := f[r.URL.Host]
+	if !ok {
+		return nil, fmt.Errorf("unexpected request to %s", r.URL)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w.Result(), nil
+}
+
 func newTestMetadataServer(t testing.TB, anilistStatus int, anilistBody string, malStatus int, malBody string) (*metadataServer, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
 
-	mapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(testMainFribbJSON))
-	}))
-	t.Cleanup(mapSrv.Close)
-
-	var alHits atomic.Int32
-	alSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		alHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(anilistStatus)
-		_, _ = w.Write([]byte(anilistBody))
-	}))
-	t.Cleanup(alSrv.Close)
-
-	var malHits atomic.Int32
-	malSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		malHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(malStatus)
-		_, _ = w.Write([]byte(malBody))
-	}))
-	t.Cleanup(malSrv.Close)
-
-	client := provider.NewClient(
-		provider.WithMapper(provider.NewIDMapper(
-			provider.WithMappingURL(mapSrv.URL),
-			provider.WithMappingHTTPClient(mapSrv.Client()),
-			provider.WithMappingCachePath(""),
-			provider.WithMappingMinEntries(1),
-		)),
-		provider.WithAniListClient(provider.NewAniListClient(
-			provider.WithAniListEndpoint(alSrv.URL),
-			provider.WithAniListHTTPClient(alSrv.Client()),
-			provider.WithAniListBatchWindow(5*time.Millisecond),
-		)),
-		provider.WithMALClient(provider.NewMALClient(
-			provider.WithJikanBaseURL(malSrv.URL),
-			provider.WithMALBaseURL(malSrv.URL),
-			provider.WithMALHTTPClient(malSrv.Client()),
-		)),
-	)
+	var alHits, malHits atomic.Int32
+	answer := func(hits *atomic.Int32, status int, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}
+	}
+	mal := answer(&malHits, malStatus, malBody)
+	// The empty entries satisfy the check for a truncated download.
+	mapping := "[" + strings.Repeat("{},", 5000) + testMainFribbJSON[1:]
+	client := provider.NewClient("test", fakeUpstreams{
+		"raw.githubusercontent.com": answer(new(atomic.Int32), http.StatusOK, mapping),
+		"graphql.anilist.co":        answer(&alHits, anilistStatus, anilistBody),
+		"api.jikan.moe":             mal,
+		"api.myanimelist.net":       mal,
+	})
 	return &metadataServer{client: client}, &alHits, &malHits
 }
 
@@ -176,7 +182,7 @@ func TestManifestContract(t *testing.T) {
 		}
 	}
 	slices.Sort(declaredIDs)
-	if want := provider.RatingSourceKeys(); !reflect.DeepEqual(declaredIDs, want) {
+	if want := []string{provider.RatingSourceAniList, provider.RatingSourceMyAnimeList}; !reflect.DeepEqual(declaredIDs, want) {
 		t.Fatalf("declared rating_sources = %v, want %v", declaredIDs, want)
 	}
 

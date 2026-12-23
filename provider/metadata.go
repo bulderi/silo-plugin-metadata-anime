@@ -9,17 +9,11 @@ const (
 	RatingSourceMyAnimeList = "myanimelist"
 )
 
-// RatingSourceKeys returns every rating source key the provider can emit, in
-// sorted order, for manifest parity tests.
-func RatingSourceKeys() []string {
-	return []string{RatingSourceAniList, RatingSourceMyAnimeList}
-}
-
 // Request is one enrichment lookup for a movie or series already identified by
 // a primary metadata provider such as TVDB or TMDB.
 type Request struct {
 	ExternalIDs map[string]string // keys "tvdb", "tmdb" and "imdb"
-	ContentType string // "movie" or "series"
+	ContentType string            // "movie" or "series"
 }
 
 // ImageRequest is one artwork lookup for an already identified item or season.

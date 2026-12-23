@@ -66,27 +66,21 @@ func newMockProviderWithMapping(t *testing.T, mapping string, anilistByID map[in
 	}))
 	t.Cleanup(malSrv.Close)
 
-	mapper := NewIDMapper(
+	mapper := testMapper(
 		WithMappingURL(mappingSrv.URL),
-		WithMappingHTTPClient(mappingSrv.Client()),
 		WithMappingCachePath(""),
 		WithMappingMinEntries(1),
 	)
-	alClient := NewAniListClient(
+	alClient := testAniList(
 		WithAniListEndpoint(anilistSrv.URL),
-		WithAniListHTTPClient(anilistSrv.Client()),
 		WithAniListBatchWindow(5*time.Millisecond),
 	)
-	malClient := NewMALClient(
+	malClient := testMAL(
 		WithJikanBaseURL(malSrv.URL),
 		WithMALBaseURL(malSrv.URL),
-		WithMALHTTPClient(malSrv.Client()),
 	)
-	client := NewClient(
-		WithMapper(mapper),
-		WithAniListClient(alClient),
-		WithMALClient(malClient),
-	)
+	client := NewClient("test", nil)
+	client.mapper, client.anilist, client.mal = mapper, alClient, malClient
 	return client, &anilistHits, &malHits
 }
 
@@ -536,9 +530,8 @@ func TestClientGetImagesSeasonWithMALOnlyAndRatingWeightingSeparation(t *testing
 		AverageScore: 90,
 		Popularity:   100000,
 		Stats: &AniListStat{ScoreDistribution: []struct {
-			Score  int `json:"score"`
 			Amount int `json:"amount"`
-		}{{Score: 90, Amount: 50000}}},
+		}{{Amount: 50000}}},
 	}
 	s2NoStats := &AniListMedia{
 		AverageScore: 50,

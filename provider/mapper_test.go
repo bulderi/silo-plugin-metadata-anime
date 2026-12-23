@@ -135,12 +135,11 @@ func newTestMapper(t *testing.T, body string, opts ...MapperOption) (*IDMapper, 
 
 	baseOpts := []MapperOption{
 		WithMappingURL(srv.URL),
-		WithMappingHTTPClient(srv.Client()),
 		WithMappingCachePath(""),
 		WithMappingMinEntries(1),
 	}
 	baseOpts = append(baseOpts, opts...)
-	return NewIDMapper(baseOpts...), &hits
+	return testMapper(baseOpts...), &hits
 }
 
 func TestIDMapperSeriesLookupAndMultiSeasonSorting(t *testing.T) {
@@ -280,9 +279,8 @@ func TestIDMapperETag304Refresh(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	mapper := NewIDMapper(
+	mapper := testMapper(
 		WithMappingURL(srv.URL),
-		WithMappingHTTPClient(srv.Client()),
 		WithMappingCachePath(""),
 		WithMappingMinEntries(1),
 		WithMappingClock(now),
@@ -354,9 +352,8 @@ func TestIDMapperDiskCacheLoadAndStaleFallback(t *testing.T) {
 	}))
 	defer failingSrv.Close()
 
-	mapper2 := NewIDMapper(
+	mapper2 := testMapper(
 		WithMappingURL(failingSrv.URL),
-		WithMappingHTTPClient(failingSrv.Client()),
 		WithMappingCachePath(cachePath),
 		WithMappingMinEntries(1),
 	)
@@ -373,9 +370,8 @@ func TestIDMapperDiskCacheLoadAndStaleFallback(t *testing.T) {
 	if err := os.Chtimes(cachePath, staleTime, staleTime); err != nil {
 		t.Fatalf("Chtimes: %v", err)
 	}
-	mapper3 := NewIDMapper(
+	mapper3 := testMapper(
 		WithMappingURL(failingSrv.URL),
-		WithMappingHTTPClient(failingSrv.Client()),
 		WithMappingCachePath(cachePath),
 		WithMappingMinEntries(1),
 	)
@@ -411,9 +407,8 @@ func TestIDMapperPersistsETagAcrossRestartsAndTouchesOn304(t *testing.T) {
 	defer srv.Close()
 
 	// Cold fetch writes the index together with its ETag.
-	m1 := NewIDMapper(
+	m1 := testMapper(
 		WithMappingURL(srv.URL),
-		WithMappingHTTPClient(srv.Client()),
 		WithMappingCachePath(cachePath),
 		WithMappingMinEntries(1),
 	)
@@ -427,9 +422,8 @@ func TestIDMapperPersistsETagAcrossRestartsAndTouchesOn304(t *testing.T) {
 		t.Fatalf("Chtimes: %v", err)
 	}
 	return304.Store(true)
-	m2 := NewIDMapper(
+	m2 := testMapper(
 		WithMappingURL(srv.URL),
-		WithMappingHTTPClient(srv.Client()),
 		WithMappingCachePath(cachePath),
 		WithMappingMinEntries(1),
 	)
@@ -441,9 +435,8 @@ func TestIDMapperPersistsETagAcrossRestartsAndTouchesOn304(t *testing.T) {
 	}
 
 	// Because 304 touched mtime, a third restart within 24h needs 0 network calls.
-	m3 := NewIDMapper(
+	m3 := testMapper(
 		WithMappingURL(srv.URL),
-		WithMappingHTTPClient(srv.Client()),
 		WithMappingCachePath(cachePath),
 		WithMappingMinEntries(1),
 	)
@@ -564,7 +557,7 @@ func TestIDMapperBlocksCrossOriginRedirect(t *testing.T) {
 	}))
 	defer redirSrv.Close()
 
-	mapper := NewIDMapper(
+	mapper := testMapper(
 		WithMappingURL(redirSrv.URL),
 		WithMappingCachePath(""),
 		WithMappingMinEntries(1),

@@ -64,7 +64,7 @@ func TestIndependentSources(t *testing.T) {
 		c.SetConfig(cfg)
 		srv := httptest.NewServer(respondStatus(http.StatusServiceUnavailable))
 		defer srv.Close()
-		c.anilist = NewAniListClient(WithAniListEndpoint(srv.URL))
+		c.anilist = testAniList(WithAniListEndpoint(srv.URL))
 		if got, err := c.GetMetadata(ctx, req); got != nil || !errors.Is(err, ErrRateLimited) {
 			t.Fatalf("want rate limit, got %+v, %v", got, err)
 		}
@@ -127,7 +127,7 @@ func TestSourceDeadlines(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
 		defer srv.Close()
 		defer close(release)
-		c.anilist = NewAniListClient(WithAniListEndpoint(srv.URL))
+		c.anilist = testAniList(WithAniListEndpoint(srv.URL))
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		got, err := c.GetImages(ctx, art)
@@ -151,7 +151,7 @@ func TestSourceDeadlines(t *testing.T) {
 			if slow == "AniList" {
 				srv := httptest.NewServer(http.HandlerFunc(block))
 				t.Cleanup(srv.Close)
-				c.anilist = NewAniListClient(WithAniListEndpoint(srv.URL))
+				c.anilist = testAniList(WithAniListEndpoint(srv.URL))
 			}
 			strict := cfg
 			strict.PreferRetries = true

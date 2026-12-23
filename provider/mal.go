@@ -71,71 +71,18 @@ type MALClient struct {
 	cache        *ttlCache[malCacheKey, *MALMedia]
 }
 
-// MALOption configures a MALClient.
-type MALOption func(*MALClient)
-
-// WithJikanBaseURL overrides Jikan's base URL (for tests).
-func WithJikanBaseURL(rawURL string) MALOption {
-	return func(c *MALClient) {
-		if strings.TrimSpace(rawURL) != "" {
-			c.jikanBase = strings.TrimRight(rawURL, "/")
-		}
-	}
-}
-
-// WithMALBaseURL overrides official MAL API v2's base URL (for tests).
-func WithMALBaseURL(rawURL string) MALOption {
-	return func(c *MALClient) {
-		if strings.TrimSpace(rawURL) != "" {
-			c.malBase = strings.TrimRight(rawURL, "/")
-		}
-	}
-}
-
-// WithMALHTTPClient sets the HTTP client used by MALClient.
-func WithMALHTTPClient(hc *http.Client) MALOption {
-	return func(c *MALClient) {
-		if hc != nil {
-			c.httpClient = hc
-		}
-	}
-}
-
-// WithMALUserAgent sets the User-Agent header.
-func WithMALUserAgent(ua string) MALOption {
-	return func(c *MALClient) {
-		if strings.TrimSpace(ua) != "" {
-			c.userAgent = ua
-		}
-	}
-}
-
-// WithMALClock overrides the clock (for tests).
-func WithMALClock(fn func() time.Time) MALOption {
-	return func(c *MALClient) {
-		if fn != nil {
-			c.now = fn
-		}
-	}
-}
-
-// NewMALClient creates a new MyAnimeList/Jikan client.
-func NewMALClient(opts ...MALOption) *MALClient {
-	c := &MALClient{
+func newMALClient(userAgent string, transport http.RoundTripper) *MALClient {
+	return &MALClient{
 		jikanBase:    DefaultJikanURL,
 		malBase:      DefaultMALAPIURL,
-		httpClient:   newConfinedHTTPClient(20 * time.Second),
-		userAgent:    "silo-plugin-metadata-anime",
+		httpClient:   newConfinedHTTPClient(20*time.Second, transport),
+		userAgent:    userAgent,
 		now:          time.Now,
 		jikanLimiter: rate.NewLimiter(rate.Every(1100*time.Millisecond), 2), // ~54/min, under Jikan's 60/min cap
 		malLimiter:   rate.NewLimiter(rate.Every(1050*time.Millisecond), 2), // ~1 req/s polite pace
 		gate:         pauseGate{label: "mal/jikan"},
 		cache:        newTTLCache[malCacheKey, *MALMedia](malCacheTTL, malMaxCacheSize),
 	}
-	for _, opt := range opts {
-		opt(c)
-	}
-	return c
 }
 
 // ResetPause clears any active rate-limit pause (called when credentials change).
@@ -158,12 +105,8 @@ func (c *MALClient) Fetch(ctx context.Context, malID int, clientID string) (*MAL
 	}
 	key := malCacheKey{id: malID, official: clientID != ""}
 
-	now := c.now()
-	if media, ok := c.cache.get(key, now); ok {
+	if media, ok := c.cache.get(key, c.now()); ok {
 		return media, nil
-	}
-	if err := c.gate.check(now); err != nil {
-		return nil, err
 	}
 
 	var (

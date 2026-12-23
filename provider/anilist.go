@@ -51,7 +51,7 @@ query ($ids: [Int]) {
       averageScore
       meanScore
       popularity
-      stats { scoreDistribution { score amount } }
+      stats { scoreDistribution { amount } }
       title { romaji english native }
       synonyms
       description(asHtml: false)
@@ -63,7 +63,6 @@ query ($ids: [Int]) {
       trailer { id site }
       characters(sort: [ROLE, RELEVANCE], perPage: 8) {
         edges {
-          role
           node { name { full } }
           voiceActors(language: JAPANESE, sort: RELEVANCE) {
             name { full }
@@ -177,7 +176,6 @@ func (d AniListDate) FormatISO() string {
 
 type AniListStat struct {
 	ScoreDistribution []struct {
-		Score  int `json:"score"`
 		Amount int `json:"amount"`
 	} `json:"scoreDistribution"`
 }
@@ -206,7 +204,6 @@ type AniListTrailer struct {
 
 type AniListCharacters struct {
 	Edges []struct {
-		Role string `json:"role"`
 		Node struct {
 			Name struct {
 				Full string `json:"full"`
@@ -268,67 +265,9 @@ type AniListClient struct {
 	cache   *ttlCache[int, *AniListMedia]
 
 	mu            sync.Mutex
-	knownLimit    int
 	cooldownUntil time.Time
 	calls         map[int]*anilistCall
 	open          *anilistBatch // accepts more IDs until it is sent
-}
-
-// AniListOption configures an AniListClient.
-type AniListOption func(*AniListClient)
-
-// WithAniListEndpoint overrides the GraphQL URL (for tests).
-func WithAniListEndpoint(rawURL string) AniListOption {
-	return func(c *AniListClient) {
-		if strings.TrimSpace(rawURL) != "" {
-			c.endpoint = rawURL
-		}
-	}
-}
-
-// WithAniListHTTPClient sets the HTTP client used by AniListClient.
-func WithAniListHTTPClient(hc *http.Client) AniListOption {
-	return func(c *AniListClient) {
-		if hc != nil {
-			c.httpClient = hc
-		}
-	}
-}
-
-// WithAniListUserAgent sets the User-Agent header.
-func WithAniListUserAgent(ua string) AniListOption {
-	return func(c *AniListClient) {
-		if strings.TrimSpace(ua) != "" {
-			c.userAgent = ua
-		}
-	}
-}
-
-// WithAniListBatchWindow overrides the coalescing delay (for tests).
-func WithAniListBatchWindow(d time.Duration) AniListOption {
-	return func(c *AniListClient) {
-		if d > 0 {
-			c.batchWindow = d
-		}
-	}
-}
-
-// WithAniListClock overrides the clock (for tests).
-func WithAniListClock(fn func() time.Time) AniListOption {
-	return func(c *AniListClient) {
-		if fn != nil {
-			c.now = fn
-		}
-	}
-}
-
-// WithAniListSleep overrides the inline cooldown sleeper (for tests).
-func WithAniListSleep(fn func(context.Context, time.Duration) error) AniListOption {
-	return func(c *AniListClient) {
-		if fn != nil {
-			c.sleep = fn
-		}
-	}
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {
@@ -345,12 +284,11 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// NewAniListClient creates a new batched AniList GraphQL client.
-func NewAniListClient(opts ...AniListOption) *AniListClient {
-	c := &AniListClient{
+func newAniListClient(userAgent string, transport http.RoundTripper) *AniListClient {
+	return &AniListClient{
 		endpoint:    DefaultAniListURL,
-		httpClient:  newConfinedHTTPClient(25 * time.Second),
-		userAgent:   "silo-plugin-metadata-anime",
+		httpClient:  newConfinedHTTPClient(25*time.Second, transport),
+		userAgent:   userAgent,
 		batchWindow: anilistBatchWindow,
 		batchBudget: anilistBatchBudget,
 		now:         time.Now,
@@ -358,13 +296,8 @@ func NewAniListClient(opts ...AniListOption) *AniListClient {
 		limiter:     rate.NewLimiter(rate.Every(time.Minute/anilistDefaultPerMin), anilistDefaultBurst),
 		gate:        pauseGate{label: "anilist"},
 		cache:       newTTLCache[int, *AniListMedia](anilistCacheTTL, anilistMaxCacheSize),
-		knownLimit:  anilistDefaultPerMin,
 		calls:       make(map[int]*anilistCall),
 	}
-	for _, opt := range opts {
-		opt(c)
-	}
-	return c
 }
 
 // FetchMany retrieves AniList media records for the given AniList IDs, serving
@@ -648,12 +581,7 @@ func (c *AniListClient) observeRateLimitCap(h http.Header) {
 	if raw := strings.TrimSpace(h.Get("X-RateLimit-Limit")); raw != "" {
 		if lim, err := strconv.Atoi(raw); err == nil && lim >= 5 && lim <= 300 {
 			safe := max(lim-4, 4)
-			c.mu.Lock()
-			if safe != c.knownLimit {
-				c.knownLimit = safe
-				c.limiter.SetLimit(rate.Every(time.Minute / time.Duration(safe)))
-			}
-			c.mu.Unlock()
+			c.limiter.SetLimit(rate.Every(time.Minute / time.Duration(safe)))
 		}
 	}
 }

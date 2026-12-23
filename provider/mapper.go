@@ -209,74 +209,16 @@ type IDMapper struct {
 	failure     atomic.Pointer[error] // the latest failed download without a cached index
 }
 
-// MapperOption configures an IDMapper.
-type MapperOption func(*IDMapper)
-
-// WithMappingURL overrides the Fribb/anime-lists JSON URL (useful for tests).
-func WithMappingURL(rawURL string) MapperOption {
-	return func(m *IDMapper) {
-		if strings.TrimSpace(rawURL) != "" {
-			m.sourceURL = rawURL
-		}
-	}
-}
-
-// WithMappingHTTPClient sets the HTTP client used to fetch the mapping file.
-func WithMappingHTTPClient(c *http.Client) MapperOption {
-	return func(m *IDMapper) {
-		if c != nil {
-			m.httpClient = c
-		}
-	}
-}
-
-// WithMappingCachePath sets the local disk cache path (empty disables disk cache).
-func WithMappingCachePath(path string) MapperOption {
-	return func(m *IDMapper) {
-		m.cachePath = path
-	}
-}
-
-// WithMappingUserAgent sets the User-Agent header for mapping fetches.
-func WithMappingUserAgent(ua string) MapperOption {
-	return func(m *IDMapper) {
-		if strings.TrimSpace(ua) != "" {
-			m.userAgent = ua
-		}
-	}
-}
-
-// WithMappingMinEntries overrides the minimum entry count sanity check (for tests).
-func WithMappingMinEntries(n int) MapperOption {
-	return func(m *IDMapper) {
-		m.minEntries = n
-	}
-}
-
-// WithMappingClock overrides the clock used for refresh TTL checks (for tests).
-func WithMappingClock(fn func() time.Time) MapperOption {
-	return func(m *IDMapper) {
-		if fn != nil {
-			m.now = fn
-		}
-	}
-}
-
-// NewIDMapper constructs a lazy-loading IDMapper.
-func NewIDMapper(opts ...MapperOption) *IDMapper {
-	m := &IDMapper{
+func newIDMapper(userAgent string, transport http.RoundTripper) *IDMapper {
+	return &IDMapper{
 		sourceURL:  DefaultMappingURL,
-		httpClient: newConfinedHTTPClient(30 * time.Second),
-		userAgent:  "silo-plugin-metadata-anime",
+		httpClient: newConfinedHTTPClient(30*time.Second, transport),
+		userAgent:  userAgent,
 		cachePath:  defaultMappingCachePath(),
 		minEntries: mappingMinEntries,
 		now:        time.Now,
 		refreshing: make(chan struct{}, 1),
 	}
-	for _, opt := range opts {
-		opt(m)
-	}
-	return m
 }
 
 // Lookup resolves external IDs for a movie or series into ordered anime

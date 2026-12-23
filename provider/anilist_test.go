@@ -68,9 +68,8 @@ func TestAniListClientBatchingAndVoteDistribution(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewAniListClient(
+	client := testAniList(
 		WithAniListEndpoint(srv.URL),
-		WithAniListHTTPClient(srv.Client()),
 		WithAniListBatchWindow(40*time.Millisecond),
 	)
 
@@ -160,9 +159,8 @@ func TestAniListClientAdaptiveRateLimitHeaders(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewAniListClient(
+	client := testAniList(
 		WithAniListEndpoint(srv.URL),
-		WithAniListHTTPClient(srv.Client()),
 		WithAniListBatchWindow(5*time.Millisecond),
 		WithAniListClock(func() time.Time { return currentTime }),
 	)
@@ -171,13 +169,7 @@ func TestAniListClientAdaptiveRateLimitHeaders(t *testing.T) {
 		t.Fatalf("FetchMany(1) error = %v", err)
 	}
 
-	client.mu.Lock()
-	gotKnown := client.knownLimit
-	client.mu.Unlock()
-	if gotKnown != 86 {
-		t.Fatalf("knownLimit = %d, want 86 (90 - 4 safety margin)", gotKnown)
-	}
-	wantRate := rate.Every(time.Minute / 86)
+	wantRate := rate.Every(time.Minute / 86) // 90 minus the safety margin of 4
 	if gotRate := client.limiter.Limit(); gotRate != wantRate {
 		t.Fatalf("limiter.Limit() = %v, want %v", gotRate, wantRate)
 	}
@@ -242,13 +234,12 @@ func TestAniListClientInlineSoftCooldown(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewAniListClient(
+	client := testAniList(
 		WithAniListEndpoint(srv.URL),
-		WithAniListHTTPClient(srv.Client()),
 		WithAniListBatchWindow(5*time.Millisecond),
 		WithAniListClock(now),
-		WithAniListSleep(fakeSleep),
 	)
+	client.sleep = fakeSleep
 
 	// 1) X-RateLimit-Remaining: 0 without X-RateLimit-Reset sets an 8s inline cooldown.
 	if _, err := client.FetchMany(context.Background(), []int{1}); err != nil {
@@ -318,9 +309,8 @@ func TestAniListClientHTTP429RetryAfterPauseAndResume(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewAniListClient(
+	client := testAniList(
 		WithAniListEndpoint(srv.URL),
-		WithAniListHTTPClient(srv.Client()),
 		WithAniListBatchWindow(5*time.Millisecond),
 		WithAniListClock(now),
 	)
@@ -386,9 +376,8 @@ func TestAniListClientTTLCache(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewAniListClient(
+	client := testAniList(
 		WithAniListEndpoint(srv.URL),
-		WithAniListHTTPClient(srv.Client()),
 		WithAniListBatchWindow(5*time.Millisecond),
 		WithAniListClock(now),
 	)
@@ -493,9 +482,8 @@ func TestAniListClientErrorResponses(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			client := NewAniListClient(
+			client := testAniList(
 				WithAniListEndpoint(srv.URL),
-				WithAniListHTTPClient(srv.Client()),
 				WithAniListBatchWindow(5*time.Millisecond),
 			)
 			_, err := client.FetchMany(context.Background(), []int{1})
@@ -522,9 +510,8 @@ func TestAniListClientPartialCachePropagatesUnusableAnswerAndBlocksCrossOriginRe
 	}))
 	defer srv.Close()
 
-	client := NewAniListClient(
+	client := testAniList(
 		WithAniListEndpoint(srv.URL),
-		WithAniListHTTPClient(srv.Client()),
 		WithAniListBatchWindow(5*time.Millisecond),
 	)
 	if _, err := client.FetchMany(context.Background(), []int{1}); err != nil {
@@ -548,7 +535,7 @@ func TestAniListClientPartialCachePropagatesUnusableAnswerAndBlocksCrossOriginRe
 	}))
 	defer redirSrv.Close()
 
-	confined := NewAniListClient(
+	confined := testAniList(
 		WithAniListEndpoint(redirSrv.URL),
 		WithAniListBatchWindow(5*time.Millisecond),
 	)
@@ -594,9 +581,8 @@ func TestAniListClientGraphQL429RetryAfterAndPartialErrors(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewAniListClient(
+	client := testAniList(
 		WithAniListEndpoint(srv.URL),
-		WithAniListHTTPClient(srv.Client()),
 		WithAniListBatchWindow(5*time.Millisecond),
 		WithAniListClock(now),
 	)
@@ -655,9 +641,8 @@ func TestAniListClientInternalBatchTimeoutMapsToUnavailable(t *testing.T) {
 		srv.Close()
 	}()
 
-	client := NewAniListClient(
+	client := testAniList(
 		WithAniListEndpoint(srv.URL),
-		WithAniListHTTPClient(srv.Client()),
 		WithAniListBatchWindow(5*time.Millisecond),
 	)
 	if _, err := client.FetchMany(context.Background(), []int{1}); err != nil {

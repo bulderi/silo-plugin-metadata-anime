@@ -47,7 +47,7 @@ func benchMapper(b *testing.B, cachePath string) (newMapper func() *IDMapper) {
 	}))
 	b.Cleanup(srv.Close)
 	return func() *IDMapper {
-		return NewIDMapper(WithMappingURL(srv.URL), WithMappingCachePath(cachePath))
+		return testMapper(WithMappingURL(srv.URL), WithMappingCachePath(cachePath))
 	}
 }
 

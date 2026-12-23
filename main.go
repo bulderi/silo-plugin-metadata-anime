@@ -161,7 +161,7 @@ func newClient() *provider.Client {
 	if version != "" {
 		userAgent += "/" + version
 	}
-	return provider.NewClient(provider.WithUserAgent(userAgent))
+	return provider.NewClient(userAgent, nil)
 }
 
 func configFromEntries(entries []*pluginv1.ConfigEntry) provider.Config {
@@ -189,14 +189,14 @@ func configFromEntries(entries []*pluginv1.ConfigEntry) provider.Config {
 			if v, ok := m["include_tags"].(bool); ok {
 				cfg.IncludeTags = v
 			}
-			if v, ok := asInt(m["min_tag_rank"]); ok {
-				cfg.MinTagRank = v
+			if v, ok := m["min_tag_rank"].(float64); ok {
+				cfg.MinTagRank = int(v)
 			}
 			if v, ok := m["hide_spoiler_tags"].(bool); ok {
 				cfg.HideSpoilerTags = v
 			}
-			if v, ok := asInt(m["max_tags"]); ok {
-				cfg.MaxTags = v
+			if v, ok := m["max_tags"].(float64); ok {
+				cfg.MaxTags = int(v)
 			}
 			if v, ok := m["include_studios"].(bool); ok {
 				cfg.IncludeStudios = v
@@ -216,19 +216,6 @@ func configFromEntries(entries []*pluginv1.ConfigEntry) provider.Config {
 		}
 	}
 	return cfg.Normalize()
-}
-
-func asInt(v any) (int, bool) {
-	switch n := v.(type) {
-	case float64:
-		return int(n), true
-	case int:
-		return n, true
-	case int64:
-		return int(n), true
-	default:
-		return 0, false
-	}
 }
 
 // metadataItemFromResult converts a provider.Result into Silo's protobuf wire

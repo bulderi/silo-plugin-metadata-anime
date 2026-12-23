@@ -19,8 +19,9 @@ const maxRetryAfter = 1 * time.Hour
 // newConfinedHTTPClient creates an HTTP client that rejects cross-origin and
 // scheme-downgrading redirects so credentials such as X-MAL-CLIENT-ID and
 // traffic stay confined to the configured upstream host (see SECURITY.md).
-func newConfinedHTTPClient(timeout time.Duration) *http.Client {
+func newConfinedHTTPClient(timeout time.Duration, transport http.RoundTripper) *http.Client {
 	return &http.Client{
+		Transport:     transport,
 		Timeout:       timeout,
 		CheckRedirect: confinedCheckRedirect,
 	}

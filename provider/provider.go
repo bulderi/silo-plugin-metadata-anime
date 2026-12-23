@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
+	"net/http"
 	"sync"
 	"time"
 )
@@ -20,72 +20,14 @@ type Client struct {
 	cfg Config
 }
 
-// ClientOption configures a Client.
-type ClientOption func(*Client)
-
-// WithMapper injects a custom IDMapper.
-func WithMapper(m *IDMapper) ClientOption {
-	return func(c *Client) {
-		if m != nil {
-			c.mapper = m
-		}
+// NewClient creates a Client. A nil transport selects http.DefaultTransport.
+func NewClient(userAgent string, transport http.RoundTripper) *Client {
+	return &Client{
+		mapper:  newIDMapper(userAgent, transport),
+		anilist: newAniListClient(userAgent, transport),
+		mal:     newMALClient(userAgent, transport),
+		cfg:     DefaultConfig(),
 	}
-}
-
-// WithAniListClient injects a custom AniListClient.
-func WithAniListClient(a *AniListClient) ClientOption {
-	return func(c *Client) {
-		if a != nil {
-			c.anilist = a
-		}
-	}
-}
-
-// WithMALClient injects a custom MALClient.
-func WithMALClient(m *MALClient) ClientOption {
-	return func(c *Client) {
-		if m != nil {
-			c.mal = m
-		}
-	}
-}
-
-// WithUserAgent sets the User-Agent on default sub-clients.
-func WithUserAgent(ua string) ClientOption {
-	return func(c *Client) {
-		if strings.TrimSpace(ua) == "" {
-			return
-		}
-		if c.mapper == nil {
-			c.mapper = NewIDMapper(WithMappingUserAgent(ua))
-		}
-		if c.anilist == nil {
-			c.anilist = NewAniListClient(WithAniListUserAgent(ua))
-		}
-		if c.mal == nil {
-			c.mal = NewMALClient(WithMALUserAgent(ua))
-		}
-	}
-}
-
-// NewClient creates a ready-to-use anime enrichment Client.
-func NewClient(opts ...ClientOption) *Client {
-	c := &Client{
-		cfg: DefaultConfig(),
-	}
-	for _, opt := range opts {
-		opt(c)
-	}
-	if c.mapper == nil {
-		c.mapper = NewIDMapper()
-	}
-	if c.anilist == nil {
-		c.anilist = NewAniListClient()
-	}
-	if c.mal == nil {
-		c.mal = NewMALClient()
-	}
-	return c
 }
 
 // SetConfig atomically updates the client's runtime configuration.

@@ -47,9 +47,8 @@ func TestMALClientJikanV4(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewMALClient(
+	client := testMAL(
 		WithJikanBaseURL(srv.URL),
-		WithMALHTTPClient(srv.Client()),
 		WithMALClock(func() time.Time { return currentTime }),
 	)
 
@@ -121,9 +120,8 @@ func TestMALClientOfficialAPIv2(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewMALClient(
+	client := testMAL(
 		WithMALBaseURL(srv.URL),
-		WithMALHTTPClient(srv.Client()),
 	)
 
 	got, err := client.Fetch(context.Background(), 164, "  my-client-id  ")
@@ -229,10 +227,9 @@ func TestMALClientStatusHandling(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			client := NewMALClient(
+			client := testMAL(
 				WithJikanBaseURL(srv.URL),
 				WithMALBaseURL(srv.URL),
-				WithMALHTTPClient(srv.Client()),
 			)
 			got, err := client.Fetch(context.Background(), 999, tt.clientID)
 			if tt.wantErr != nil {
@@ -275,9 +272,8 @@ func TestMALClient429PauseAndReset(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewMALClient(
+	client := testMAL(
 		WithMALBaseURL(srv.URL),
-		WithMALHTTPClient(srv.Client()),
 		WithMALClock(func() time.Time {
 			mu.Lock()
 			defer mu.Unlock()
@@ -333,7 +329,7 @@ func TestMALClientBlocksCrossOriginRedirectWithoutLeakingClientID(t *testing.T) 
 	defer redirSrv.Close()
 
 	// Uses default confined HTTP client (no custom client override).
-	client := NewMALClient(WithMALBaseURL(redirSrv.URL))
+	client := testMAL(WithMALBaseURL(redirSrv.URL))
 	_, err := client.Fetch(context.Background(), 1, "super-secret-client-id")
 	if !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("Fetch cross-origin redirect error = %v, want ErrUnavailable", err)
@@ -358,10 +354,9 @@ func TestMALClientCacheSeparatesOfficialAndJikanAndMapsLimiterOverflow(t *testin
 	}))
 	defer malSrv.Close()
 
-	client := NewMALClient(
+	client := testMAL(
 		WithJikanBaseURL(jikanSrv.URL),
 		WithMALBaseURL(malSrv.URL),
-		WithMALHTTPClient(jikanSrv.Client()),
 	)
 
 	j, err := client.Fetch(context.Background(), 1, "")
@@ -404,9 +399,8 @@ func TestMALClientCancelDuringBodyReadReturnsCanceled(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewMALClient(
+	client := testMAL(
 		WithMALBaseURL(srv.URL),
-		WithMALHTTPClient(srv.Client()),
 	)
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {

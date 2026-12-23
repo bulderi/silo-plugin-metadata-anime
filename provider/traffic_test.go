@@ -26,8 +26,8 @@ func respond(status int, body string) *http.Response {
 
 // fakeAniList answers every requested ID after a fixed delay and counts the
 // requests. It opens no sockets, so synctest can run it on a fake clock.
-func fakeAniList(requests *atomic.Int32, delay time.Duration) *http.Client {
-	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+func fakeAniList(requests *atomic.Int32, delay time.Duration) http.RoundTripper {
+	return roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		requests.Add(1)
 		var req struct {
 			Variables struct {
@@ -43,7 +43,7 @@ func fakeAniList(requests *atomic.Int32, delay time.Duration) *http.Client {
 			media[i] = fmt.Sprintf(`{"id":%d,"averageScore":80}`, id)
 		}
 		return respond(http.StatusOK, `{"data":{"Page":{"media":[`+strings.Join(media, ",")+`]}}}`), nil
-	})}
+	})
 }
 
 // TestAniListTraffic runs against the real pacing (26 requests a minute) on a
@@ -66,7 +66,7 @@ func TestAniListTraffic(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var requests, next, failed atomic.Int32
-				c := NewAniListClient(WithAniListHTTPClient(fakeAniList(&requests, upstream)))
+				c := newAniListClient("test", fakeAniList(&requests, upstream))
 				start := time.Now()
 				var wg sync.WaitGroup
 				for w := range tc.workers {
@@ -100,7 +100,7 @@ func TestAniListTraffic(t *testing.T) {
 func TestAniListSharesRequestInFlight(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var requests atomic.Int32
-		c := NewAniListClient(WithAniListHTTPClient(fakeAniList(&requests, time.Second)))
+		c := newAniListClient("test", fakeAniList(&requests, time.Second))
 
 		first, cancel := context.WithCancel(t.Context())
 		firstErr := make(chan error, 1)
@@ -127,17 +127,16 @@ func TestMappingOutageIsSharedByWaitingLookups(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var requests atomic.Int32
 		status := http.StatusServiceUnavailable
-		m := NewIDMapper(WithMappingCachePath(""), WithMappingMinEntries(1), WithMappingHTTPClient(&http.Client{
-			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				requests.Add(1)
-				select {
-				case <-time.After(30 * time.Second):
-					return respond(status, testFribbJSON), nil
-				case <-r.Context().Done():
-					return nil, r.Context().Err()
-				}
-			}),
+		m := newIDMapper("test", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			requests.Add(1)
+			select {
+			case <-time.After(30 * time.Second):
+				return respond(status, testFribbJSON), nil
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
 		}))
+		m.cachePath, m.minEntries = "", 1
 		ids := map[string]string{"tvdb": "70001"}
 
 		start := time.Now()
