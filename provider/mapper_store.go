@@ -187,13 +187,23 @@ func (m *IDMapper) ensureIndex(ctx context.Context) (*mappingIndex, error) {
 		return idx, nil
 	}
 
-	m.refreshMu.Lock()
-	defer m.refreshMu.Unlock()
+	earlierFailure := m.failure.Load()
+	select {
+	case m.refreshing <- struct{}{}:
+		defer func() { <-m.refreshing }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 
 	now := m.now()
 	idx, ok := m.currentIndex(now)
 	if ok {
 		return idx, nil
+	}
+
+	// A download that failed while this caller waited for it answers for both.
+	if failure := m.failure.Load(); idx == nil && failure != earlierFailure {
+		return nil, *failure
 	}
 
 	// On cold start, use the disk cache if it is fresh. Otherwise keep it as a
@@ -221,7 +231,9 @@ func (m *IDMapper) ensureIndex(ctx context.Context) (*mappingIndex, error) {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		return nil, fmt.Errorf("%w: fetch anime ID mapping: %s", ErrUnavailable, err.Error())
+		err = fmt.Errorf("%w: fetch anime ID mapping: %s", ErrUnavailable, err.Error())
+		m.failure.Store(&err)
+		return nil, err
 	}
 	if fresh == idx {
 		_ = os.Chtimes(m.cachePath, now, now) // Restarts within a day skip the request too.

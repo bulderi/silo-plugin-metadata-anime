@@ -122,3 +122,53 @@ func TestAniListSharesRequestInFlight(t *testing.T) {
 		}
 	})
 }
+
+func TestMappingOutageIsSharedByWaitingLookups(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests atomic.Int32
+		status := http.StatusServiceUnavailable
+		m := NewIDMapper(WithMappingCachePath(""), WithMappingMinEntries(1), WithMappingHTTPClient(&http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				requests.Add(1)
+				select {
+				case <-time.After(30 * time.Second):
+					return respond(status, testFribbJSON), nil
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+			}),
+		}))
+		ids := map[string]string{"tvdb": "70001"}
+
+		start := time.Now()
+		var wg sync.WaitGroup
+		for range 32 {
+			wg.Go(func() {
+				if _, err := m.Lookup(t.Context(), contentKindSeries, ids); !errors.Is(err, ErrUnavailable) {
+					t.Errorf("lookup during outage = %v, want ErrUnavailable", err)
+				}
+			})
+		}
+		wg.Wait()
+		if n, took := requests.Load(), time.Since(start); n != 1 || took != 30*time.Second {
+			t.Errorf("%d requests in %s, want 1 in 30s", n, took)
+		}
+
+		// A canceled caller's failure is its own, and a later lookup retries.
+		status = http.StatusOK
+		canceled, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		wg.Go(func() {
+			if _, err := m.Lookup(canceled, contentKindSeries, ids); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("canceled lookup = %v", err)
+			}
+		})
+		synctest.Wait()
+		wg.Go(func() {
+			if got, err := m.Lookup(t.Context(), contentKindSeries, ids); err != nil || len(got.Entries) != 3 {
+				t.Errorf("lookup after recovery = %+v, %v", got, err)
+			}
+		})
+		wg.Wait()
+	})
+}

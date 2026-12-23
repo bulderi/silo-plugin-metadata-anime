@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -204,7 +205,8 @@ type IDMapper struct {
 	idx         *mappingIndex
 	loadedAt    time.Time
 	lastAttempt time.Time
-	refreshMu   sync.Mutex
+	refreshing  chan struct{}         // held by the one caller loading or downloading
+	failure     atomic.Pointer[error] // the latest failed download without a cached index
 }
 
 // MapperOption configures an IDMapper.
@@ -269,6 +271,7 @@ func NewIDMapper(opts ...MapperOption) *IDMapper {
 		cachePath:  defaultMappingCachePath(),
 		minEntries: mappingMinEntries,
 		now:        time.Now,
+		refreshing: make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		opt(m)
