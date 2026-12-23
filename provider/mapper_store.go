@@ -255,7 +255,11 @@ func (m *IDMapper) loadDiskCache() (*mappingIndex, time.Time) {
 	if err != nil {
 		return nil, time.Time{}
 	}
-	return decodeMappingIndex(data), info.ModTime()
+	idx := decodeMappingIndex(data)
+	if idx == nil || len(idx.records)/mappingRecordSize < m.minEntries {
+		return nil, time.Time{}
+	}
+	return idx, info.ModTime()
 }
 
 // saveDiskCache replaces the cache file atomically. A failure only costs a
@@ -403,8 +407,9 @@ func parseFribbMapping(r io.Reader, minEntries int) (*mappingIndex, error) {
 	if _, err := dec.Token(); err != nil { // the closing bracket
 		return nil, fmt.Errorf("decode mapping JSON: %w", err)
 	}
-	if count < minEntries {
-		return nil, fmt.Errorf("mapping file has only %d entries (need at least %d)", count, minEntries)
+	// Counting IDs also catches a complete file whose fields have been renamed.
+	if len(records) < minEntries {
+		return nil, fmt.Errorf("mapping file has only %d usable IDs (need at least %d)", len(records), minEntries)
 	}
 
 	slices.SortStableFunc(records, func(a, b mappingRecord) int {

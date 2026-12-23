@@ -105,8 +105,8 @@ func newTestMetadataServer(t testing.TB, anilistStatus int, anilistBody string, 
 		}
 	}
 	mal := answer(&malHits, malStatus, malBody)
-	// The empty entries satisfy the check for a truncated download.
-	mapping := "[" + strings.Repeat("{},", 5000) + testMainFribbJSON[1:]
+	// The extra IDs satisfy the check for a truncated download.
+	mapping := "[" + strings.Repeat(`{"anilist_id":1,"tvdb_id":1},`, 5000) + testMainFribbJSON[1:]
 	client := provider.NewClient("test", fakeUpstreams{
 		"raw.githubusercontent.com": answer(new(atomic.Int32), http.StatusOK, mapping),
 		"graphql.anilist.co":        answer(&alHits, anilistStatus, anilistBody),

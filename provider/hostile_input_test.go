@@ -2,9 +2,12 @@ package provider
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // allocated returns how many bytes fn allocates. Callers must not be parallel.
@@ -71,5 +74,46 @@ func TestLookupBoundsEntriesPerID(t *testing.T) {
 	}
 	if got := lookupSeries(idx, map[string]string{"tvdb": "70001"}); got.Primary().AniListID != 1 || len(got.Entries) != maxSeriesEntries {
 		t.Fatalf("lookup = %d entries, primary %+v", len(got.Entries), got.Primary())
+	}
+}
+
+func TestMappingWithoutUsableIDsKeepsPreviousCache(t *testing.T) {
+	t.Parallel()
+	entries := func(idField string) string {
+		var body strings.Builder
+		for id := 1; id <= 100; id++ {
+			fmt.Fprintf(&body, `,{"type":"TV",%q:%d,"tvdb_id":%d}`, idField, id, id)
+		}
+		return "[" + body.String()[1:] + "]"
+	}
+	now := time.Now()
+	cachePath := filepath.Join(t.TempDir(), "anime-map.bin")
+	start := func(body string) *IDMapper {
+		mapper, _ := newTestMapper(t, body, WithMappingCachePath(cachePath), WithMappingMinEntries(100),
+			WithMappingClock(func() time.Time { return now }))
+		return mapper
+	}
+	ids := map[string]string{"tvdb": "7"}
+	if res, err := start(entries("anilist_id")).Lookup(t.Context(), "series", ids); err != nil || res.Primary().AniListID != 7 {
+		t.Fatalf("first lookup = %+v, %v", res, err)
+	}
+
+	now = now.Add(2 * mappingRefreshInterval)
+	for _, attempt := range []string{"refresh", "restart"} {
+		res, err := start(entries("renamed_id")).Lookup(t.Context(), "series", ids)
+		if err != nil || res.Primary().AniListID != 7 {
+			t.Fatalf("%s with a mapping that lacks usable IDs = %+v, %v; want the previous index", attempt, res, err)
+		}
+	}
+
+	// An index without usable IDs that is already cached must be replaced.
+	if err := os.WriteFile(cachePath, (&mappingIndex{etag: `"v1"`, entryCount: 40_000}).encode(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(cachePath, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := start(entries("anilist_id")).Lookup(t.Context(), "series", ids); err != nil || res.Primary().AniListID != 7 {
+		t.Fatalf("lookup with an empty cached index = %+v, %v", res, err)
 	}
 }
