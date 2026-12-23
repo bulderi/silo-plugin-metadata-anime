@@ -243,7 +243,7 @@ func (m *IDMapper) ensureIndex(ctx context.Context) (*mappingIndex, error) {
 	fresh, err := m.fetchRemote(ctx, idx)
 	if err != nil {
 		if idx != nil {
-			log.Printf("anime-metadata: mapping refresh failed (%v); keeping cached index (%d entries)", err, idx.entryCount)
+			log.Printf("anime-metadata: mapping refresh failed (%s); keeping cached index (%d entries)", ErrorText(err), idx.entryCount)
 			return idx, nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {

@@ -1,6 +1,9 @@
 package provider
 
-import "errors"
+import (
+	"errors"
+	"strings"
+)
 
 // Sentinel errors mapped onto gRPC statuses by main.go to follow Silo's bulk
 // enrichment contract:
@@ -14,3 +17,15 @@ var (
 	ErrKeyRejected    = errors.New("upstream rejected credentials")
 	ErrUnusableAnswer = errors.New("upstream returned unusable data")
 )
+
+const maxErrorText = 512
+
+// ErrorText returns err's message cut to a length that is safe to log or send
+// to Silo. Upstream answers can put megabytes of their own text in an error.
+func ErrorText(err error) string {
+	text := err.Error()
+	if len(text) <= maxErrorText {
+		return text
+	}
+	return strings.ToValidUTF8(text[:maxErrorText], "") + "..."
+}

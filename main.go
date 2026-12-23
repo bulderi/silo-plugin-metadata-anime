@@ -145,7 +145,7 @@ func lookupStatus(err error) error {
 	default:
 		return err
 	}
-	return status.Error(code, err.Error())
+	return status.Error(code, provider.ErrorText(err))
 }
 
 func main() {

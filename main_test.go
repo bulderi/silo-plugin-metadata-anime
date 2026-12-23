@@ -577,3 +577,16 @@ func TestUnsupportedRPCsAndImageResolvers(t *testing.T) {
 		t.Fatalf("unsupported RPCs made upstream calls: anilist=%d mal=%d", alHits.Load(), malHits.Load())
 	}
 }
+
+func TestGetMetadataBoundsUpstreamErrorText(t *testing.T) {
+	t.Parallel()
+	server, _, _ := newTestMetadataServer(t, http.StatusOK,
+		`{"errors":[{"status":500,"message":"`+strings.Repeat("x", 1<<16)+`"}]}`, http.StatusOK, `{}`)
+	_, err := server.GetMetadata(t.Context(), &pluginv1.GetMetadataRequest{
+		ItemType: "movie", ProviderIds: mustStruct(t, map[string]any{"tmdb": "90100"}),
+	})
+	got := status.Convert(err)
+	if got.Code() != codes.Unavailable || len(got.Message()) > 1024 {
+		t.Fatalf("status = %v with a %d byte message, want Unavailable and at most 1024", got.Code(), len(got.Message()))
+	}
+}

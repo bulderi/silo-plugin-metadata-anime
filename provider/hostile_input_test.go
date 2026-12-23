@@ -3,6 +3,8 @@ package provider
 import (
 	"bytes"
 	"fmt"
+	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -234,5 +236,45 @@ func TestTrailerKeysCannotAlterTheVideoURL(t *testing.T) {
 		if got := collectVideos(media, []*AniListMedia{media}, fallback); len(got) != 1 || (got[0].SiteKey == "fallback") == valid {
 			t.Errorf("trailer %q with a MAL fallback gave %+v", key, got)
 		}
+	}
+}
+
+func TestUpstreamCannotFloodLogsAndErrors(t *testing.T) {
+	huge := strings.Repeat("1", 1<<16)
+	for name, body := range map[string]string{
+		"GraphQL message": `{"errors":[{"status":500,"message":"` + huge + `"}]}`,
+		"JSON number":     `{"data":{"Page":{"media":[{"id":` + huge + `}]}}}`,
+	} {
+		client := testAniList(WithAniListBatchWindow(time.Millisecond))
+		client.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return respond(http.StatusOK, body), nil
+		})
+		_, err := client.FetchMany(t.Context(), []int{1})
+		if err == nil {
+			t.Fatalf("%s: no error", name)
+		}
+		if got := len(ErrorText(err)); got == 0 || got > 1024 {
+			t.Errorf("%s: error text is %d bytes, want at most 1024", name, got)
+		}
+	}
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	now := time.Now()
+	cachePath := filepath.Join(t.TempDir(), "anime-map.bin")
+	clock := WithMappingClock(func() time.Time { return now })
+	ids := map[string]string{"tvdb": "70001"}
+	good, _ := newTestMapper(t, testFribbJSON, WithMappingCachePath(cachePath), clock)
+	if _, err := good.Lookup(t.Context(), "series", ids); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * mappingRefreshInterval)
+	bad, _ := newTestMapper(t, `[{"type":`+huge+`}]`, WithMappingCachePath(cachePath), clock)
+	if _, err := bad.Lookup(t.Context(), "series", ids); err != nil {
+		t.Fatal(err)
+	}
+	if logged.Len() == 0 || logged.Len() > 1024 {
+		t.Fatalf("a failed refresh logged %d bytes, want at most 1024", logged.Len())
 	}
 }
