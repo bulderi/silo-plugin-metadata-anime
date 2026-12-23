@@ -22,6 +22,7 @@ const (
 	mappingMaxBytes        = 32 << 20            // 32 MiB defensive ceiling
 	mappingMaxRecords      = 1 << 20             // about 25,000 are in use; 22 MiB in memory and on disk
 	mappingMaxIDBytes      = 4 << 10             // one entry's IDs in one namespace; the longest are below 100 bytes
+	mappingMaxPerID        = 1000                // entries sharing one ID; the most in use is 65, and lookups compare every pair
 	mappingMinEntries      = 5000                // reject truncated upstream files
 	maxSeriesEntries       = anilistMaxBatchSize // keep multi-season lookup within one 50-item AniList batch
 )

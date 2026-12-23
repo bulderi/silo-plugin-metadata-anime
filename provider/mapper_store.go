@@ -93,7 +93,7 @@ func unpackSeason(n uint16) optionalSeason {
 	return optionalSeason{num: int(n) - 1, ok: true}
 }
 
-// find returns the entries for key in upstream order.
+// find returns the entries for key in upstream order, up to mappingMaxPerID.
 func (x *mappingIndex) find(key uint64) []MappedEntry {
 	if key == 0 {
 		return nil
@@ -109,7 +109,7 @@ func (x *mappingIndex) find(key uint64) []MappedEntry {
 	}
 
 	var out []MappedEntry
-	for r := x.records[lo*mappingRecordSize:]; len(r) > 0 && binary.BigEndian.Uint64(r) == key; r = r[mappingRecordSize:] {
+	for r := x.records[lo*mappingRecordSize:]; len(r) > 0 && len(out) < mappingMaxPerID && binary.BigEndian.Uint64(r) == key; r = r[mappingRecordSize:] {
 		out = append(out, MappedEntry{
 			Type:       animeMediaType(r[20]),
 			AniListID:  int(binary.BigEndian.Uint32(r[8:])),
