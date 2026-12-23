@@ -291,50 +291,33 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 				if m == nil {
 					continue
 				}
-				if seasonScoped {
-					if s, ok := seasonByID[id]; ok && s == wantSeason {
-						if u := m.BestCoverURL(); u != "" {
-							seasonCopy := s
-							addImage(Image{Kind: "poster", URL: u, SeasonNumber: &seasonCopy})
-						}
+				season, known := seasonByID[id]
+				switch {
+				case seasonScoped:
+					if known && season == wantSeason {
+						addImage(Image{Kind: "poster", URL: m.BestCoverURL(), SeasonNumber: &season})
 					}
-					continue
-				}
-				if id == mapping.Primary().AniListID {
-					if u := m.BestCoverURL(); u != "" {
-						addImage(Image{Kind: "poster", URL: u})
-					}
-					if u := strings.TrimSpace(m.BannerImage); u != "" {
-						addImage(Image{Kind: "banner", URL: u})
-					}
-					continue
-				}
-				if kind == contentKindSeries {
-					if s, ok := seasonByID[id]; ok && s > 0 {
-						if u := m.BestCoverURL(); u != "" {
-							seasonCopy := s
-							addImage(Image{Kind: "poster", URL: u, SeasonNumber: &seasonCopy})
-						}
-					}
+				case id == mapping.Primary().AniListID:
+					addImage(Image{Kind: "poster", URL: m.BestCoverURL()})
+					addImage(Image{Kind: "banner", URL: m.BannerImage})
+				case kind == contentKindSeries && known:
+					addImage(Image{Kind: "poster", URL: m.BestCoverURL(), SeasonNumber: &season})
 				}
 			}
 		}
 	}
 
-	if cfg.UseMAL() {
-		var seasonPtr *int
-		if seasonScoped {
-			s := wantSeason
-			seasonPtr = &s
+	if cfg.UseMAL() && malID > 0 {
+		m, err := c.fetchMAL(ctx, malID, cfg.MALClientID, len(images) > 0)
+		if err := failure.recordOrReturn(ctx, err); err != nil {
+			return nil, err
 		}
-		if malID > 0 {
-			m, err := c.fetchMAL(ctx, malID, cfg.MALClientID, len(images) > 0)
-			if err := failure.recordOrReturn(ctx, err); err != nil {
-				return nil, err
+		if m != nil {
+			img := Image{Kind: "poster", URL: m.PosterURL}
+			if seasonScoped {
+				img.SeasonNumber = &wantSeason
 			}
-			if m != nil && m.PosterURL != "" {
-				addImage(Image{Kind: "poster", URL: m.PosterURL, SeasonNumber: seasonPtr})
-			}
+			addImage(img)
 		}
 	}
 

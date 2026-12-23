@@ -24,7 +24,7 @@ func buildResult(kind contentKind, primary *AniListMedia, alMedia []*AniListMedi
 
 	if primary != nil {
 		res.OriginalTitle = firstNonEmpty(primary.Title.Native, primary.Title.Romaji)
-		nativeLang := languageForCountry(normalizeCountryCode(primary.CountryOfOrigin))
+		nativeLang := languageForCountry(primary.CountryOfOrigin)
 		res.OriginalLanguage = nativeLang
 		res.TitleAliases = collectAliases(primary.Title.Native, nativeLang, primary.Title.Romaji, primary.Title.English, primary.Synonyms)
 		if desc := cleanDescription(primary.Description); desc != "" {
@@ -229,9 +229,6 @@ func collectAniListStudios(entries []*AniListMedia) []string {
 }
 
 func collectAniListTags(entries []*AniListMedia, minRank int, hideSpoilers bool, maxTags int) []string {
-	if maxTags <= 0 {
-		return nil
-	}
 	type rankedTag struct {
 		name string
 		rank int
@@ -503,16 +500,8 @@ func cleanDescription(raw string) string {
 	return strings.TrimSpace(s)
 }
 
-func normalizeCountryCode(raw string) string {
-	s := strings.ToUpper(strings.TrimSpace(raw))
-	if len(s) == 2 && s[0] >= 'A' && s[0] <= 'Z' && s[1] >= 'A' && s[1] <= 'Z' {
-		return s
-	}
-	return ""
-}
-
 func languageForCountry(cc string) string {
-	switch cc {
+	switch strings.ToUpper(strings.TrimSpace(cc)) {
 	case "JP":
 		return "ja"
 	case "CN", "TW":
