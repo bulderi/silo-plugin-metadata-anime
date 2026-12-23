@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -41,31 +42,37 @@ func parseContentKind(raw string) contentKind {
 	}
 }
 
-type animeMediaType string
+// animeMediaType values are stored in the disk cache; do not renumber them.
+type animeMediaType uint8
 
 const (
-	mediaTypeTV      animeMediaType = "TV"
-	mediaTypeONA     animeMediaType = "ONA"
-	mediaTypeOVA     animeMediaType = "OVA"
-	mediaTypeSpecial animeMediaType = "SPECIAL"
-	mediaTypeMovie   animeMediaType = "MOVIE"
+	mediaTypeOther animeMediaType = iota
+	mediaTypeTV
+	mediaTypeONA
+	mediaTypeOVA
+	mediaTypeSpecial
+	mediaTypeMovie
 )
 
 func parseAnimeMediaType(raw string) animeMediaType {
-	return animeMediaType(strings.ToUpper(strings.TrimSpace(raw)))
-}
-
-func (t animeMediaType) isMovie() bool {
-	return t == mediaTypeMovie
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "TV":
+		return mediaTypeTV
+	case "ONA":
+		return mediaTypeONA
+	case "OVA":
+		return mediaTypeOVA
+	case "SPECIAL":
+		return mediaTypeSpecial
+	case "MOVIE":
+		return mediaTypeMovie
+	default:
+		return mediaTypeOther
+	}
 }
 
 func (t animeMediaType) isMovieLike() bool {
-	switch t {
-	case mediaTypeMovie, mediaTypeOVA, mediaTypeSpecial, mediaTypeONA:
-		return true
-	default:
-		return false
-	}
+	return t != mediaTypeOther && t != mediaTypeTV
 }
 
 func (t animeMediaType) isSeriesMain() bool {
@@ -149,16 +156,10 @@ func (r MappingResult) Primary() MappedEntry {
 // preserving season order.
 func (r MappingResult) AniListIDs() []int {
 	ids := make([]int, 0, len(r.Entries))
-	seen := make(map[int]struct{}, len(r.Entries))
 	for _, e := range r.Entries {
-		if e.AniListID <= 0 {
-			continue
+		if e.AniListID > 0 && !slices.Contains(ids, e.AniListID) {
+			ids = append(ids, e.AniListID)
 		}
-		if _, dup := seen[e.AniListID]; dup {
-			continue
-		}
-		seen[e.AniListID] = struct{}{}
-		ids = append(ids, e.AniListID)
 	}
 	return ids
 }
@@ -201,7 +202,6 @@ type IDMapper struct {
 
 	mu          sync.RWMutex
 	idx         *mappingIndex
-	etag        string
 	loadedAt    time.Time
 	lastAttempt time.Time
 	refreshMu   sync.Mutex
@@ -276,17 +276,10 @@ func NewIDMapper(opts ...MapperOption) *IDMapper {
 	return m
 }
 
-// Lookup resolves external IDs for a "movie" or "series" into ordered anime
+// Lookup resolves external IDs for a movie or series into ordered anime
 // entries. Returns an empty MappingResult and nil error when the title is not
 // an anime, without contacting AniList or MAL.
-func (m *IDMapper) Lookup(ctx context.Context, contentType string, externalIDs map[string]string) (MappingResult, error) {
-	return m.lookup(ctx, parseContentKind(contentType), externalIDs)
-}
-
-func (m *IDMapper) lookup(ctx context.Context, kind contentKind, externalIDs map[string]string) (MappingResult, error) {
-	if kind == contentKindUnknown {
-		return MappingResult{}, nil
-	}
+func (m *IDMapper) Lookup(ctx context.Context, kind contentKind, externalIDs map[string]string) (MappingResult, error) {
 	if err := ctx.Err(); err != nil {
 		return MappingResult{}, err
 	}
@@ -294,19 +287,11 @@ func (m *IDMapper) lookup(ctx context.Context, kind contentKind, externalIDs map
 	if err != nil {
 		return MappingResult{}, err
 	}
-	if idx == nil {
-		return MappingResult{}, ErrUnavailable
-	}
-
-	tvdb := normalizeNumericID(externalIDs["tvdb"])
-	tmdb := normalizeNumericID(externalIDs["tmdb"])
-	imdb := normalizeIMDbID(externalIDs["imdb"])
-
 	switch kind {
 	case contentKindMovie:
-		return lookupMovie(idx, tmdb, imdb), nil
+		return lookupMovie(idx, externalIDs), nil
 	case contentKindSeries:
-		return lookupSeries(idx, tvdb, tmdb, imdb), nil
+		return lookupSeries(idx, externalIDs), nil
 	default:
 		return MappingResult{}, nil
 	}
@@ -319,13 +304,10 @@ func positiveIDSortKey(id int) int {
 	return math.MaxInt
 }
 
-func lookupMovie(idx *mappingIndex, tmdb, imdb string) MappingResult {
-	var raw []MappedEntry
-	if tmdb != "" {
-		raw = idx.byTMDBMovie[tmdb]
-	}
-	if len(raw) == 0 && imdb != "" {
-		for _, e := range idx.byIMDb[imdb] {
+func lookupMovie(idx *mappingIndex, ids map[string]string) MappingResult {
+	raw := idx.find(numericKey(keyTMDBMovie, ids["tmdb"]))
+	if len(raw) == 0 {
+		for _, e := range idx.find(imdbKey(ids["imdb"])) {
 			if e.Type.isMovieLike() {
 				raw = append(raw, e)
 			}
@@ -351,23 +333,15 @@ func lookupMovie(idx *mappingIndex, tmdb, imdb string) MappingResult {
 	return MappingResult{Entries: entries[:1]}
 }
 
-func lookupSeries(idx *mappingIndex, tvdb, tmdb, imdb string) MappingResult {
-	var (
-		raw        []MappedEntry
-		preferTMDB bool
-	)
-	switch {
-	case tvdb != "" && len(idx.byTVDB[tvdb]) > 0:
-		raw = idx.byTVDB[tvdb]
-	case tmdb != "" && len(idx.byTMDBTV[tmdb]) > 0:
-		raw = idx.byTMDBTV[tmdb]
-		preferTMDB = true
-	case imdb != "" && len(idx.byIMDb[imdb]) > 0:
-		for _, e := range idx.byIMDb[imdb] {
-			if !e.Type.isMovie() {
-				raw = append(raw, e)
-			}
-		}
+func lookupSeries(idx *mappingIndex, ids map[string]string) MappingResult {
+	preferTMDB := false
+	raw := idx.find(numericKey(keyTVDB, ids["tvdb"]))
+	if len(raw) == 0 {
+		raw = idx.find(numericKey(keyTMDBTV, ids["tmdb"]))
+		preferTMDB = len(raw) > 0
+	}
+	if len(raw) == 0 {
+		raw = idx.find(imdbKey(ids["imdb"]))
 	}
 	if len(raw) == 0 {
 		return MappingResult{}
@@ -383,9 +357,9 @@ func lookupSeries(idx *mappingIndex, tvdb, tmdb, imdb string) MappingResult {
 	var main, fallback []MappedEntry
 	for _, e := range dedupeEntries(resolved) {
 		isSpecialSeason := e.season.ok && e.season.num == 0
-		if !e.Type.isMovie() && !isSpecialSeason && (e.Type.isSeriesMain() || (e.season.ok && e.season.num > 0)) {
+		if e.Type != mediaTypeMovie && !isSpecialSeason && (e.Type.isSeriesMain() || (e.season.ok && e.season.num > 0)) {
 			main = append(main, e)
-		} else if !e.Type.isMovie() {
+		} else if e.Type != mediaTypeMovie {
 			fallback = append(fallback, e)
 		}
 	}
@@ -430,22 +404,12 @@ func seasonSortKey(e MappedEntry) int {
 
 func dedupeEntries(in []MappedEntry) []MappedEntry {
 	out := make([]MappedEntry, 0, len(in))
-	type key struct {
-		anilist int
-		mal     int
-		season  optionalSeason
-	}
-	seen := make(map[key]struct{}, len(in))
 	for _, e := range in {
-		if e.AniListID <= 0 && e.MALID <= 0 {
-			continue
+		if !slices.ContainsFunc(out, func(o MappedEntry) bool {
+			return o.AniListID == e.AniListID && o.MALID == e.MALID && o.season == e.season
+		}) {
+			out = append(out, e)
 		}
-		k := key{anilist: e.AniListID, mal: e.MALID, season: e.season}
-		if _, dup := seen[k]; dup {
-			continue
-		}
-		seen[k] = struct{}{}
-		out = append(out, e)
 	}
 	return out
 }

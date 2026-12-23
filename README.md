@@ -33,8 +33,8 @@ Works out of the box with **zero API keys required**.
   per-season posters exposed through Silo's `GetImages` artwork picker.
 - **Zero-cost skip for non-anime libraries.** Uses the daily
   [Fribb/anime-lists](https://github.com/Fribb/anime-lists) ID map
-  (`anime-list-mini.json`, cached on disk and refreshed every 24 hours with
-  ETag validation). Non-anime titles miss locally in memory with zero outbound
+  (`anime-list-mini.json`, cached on disk as a compact index and refreshed every
+  24 hours with ETag validation). Non-anime titles miss locally in memory with zero outbound
   API calls, making the plugin safe to enable on large mixed Movie and TV
   libraries.
 

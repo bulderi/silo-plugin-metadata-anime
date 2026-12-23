@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -235,7 +236,7 @@ func TestIDMapperNonAnimeFastMissWithoutExtraNetworkCalls(t *testing.T) {
 	ctx := context.Background()
 
 	for _, req := range []struct {
-		contentType string
+		contentType contentKind
 		ids         map[string]string
 	}{
 		{"movie", map[string]string{"tmdb": "578", "imdb": "tt0073195"}},
@@ -330,7 +331,7 @@ func TestIDMapperETag304Refresh(t *testing.T) {
 
 func TestIDMapperDiskCacheLoadAndStaleFallback(t *testing.T) {
 	t.Parallel()
-	cachePath := filepath.Join(t.TempDir(), "anime-list-mini.json")
+	cachePath := filepath.Join(t.TempDir(), "anime-map.bin")
 	ctx := context.Background()
 
 	// Step 1: cold fetch populates the disk cache.
@@ -389,7 +390,7 @@ func TestIDMapperDiskCacheLoadAndStaleFallback(t *testing.T) {
 
 func TestIDMapperPersistsETagAcrossRestartsAndTouchesOn304(t *testing.T) {
 	t.Parallel()
-	cachePath := filepath.Join(t.TempDir(), "anime-list-mini.json")
+	cachePath := filepath.Join(t.TempDir(), "anime-map.bin")
 	ctx := context.Background()
 
 	var (
@@ -409,7 +410,7 @@ func TestIDMapperPersistsETagAcrossRestartsAndTouchesOn304(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Cold fetch writes both mapping JSON and .etag sidecar.
+	// Cold fetch writes the index together with its ETag.
 	m1 := NewIDMapper(
 		WithMappingURL(srv.URL),
 		WithMappingHTTPClient(srv.Client()),
@@ -451,6 +452,40 @@ func TestIDMapperPersistsETagAcrossRestartsAndTouchesOn304(t *testing.T) {
 	}
 	if hits.Load() != 2 {
 		t.Fatalf("hits after 304 touch + restart = %d, want 2", hits.Load())
+	}
+}
+
+func TestIDMapperReplacesUnusableDiskCache(t *testing.T) {
+	t.Parallel()
+	valid := (&mappingIndex{etag: `"v1"`, entryCount: 1, records: make([]byte, mappingRecordSize)}).encode()
+	flipped := bytes.Clone(valid)
+	flipped[len(flipped)-1] ^= 1
+	for name, cached := range map[string][]byte{
+		"empty":        {},
+		"1.1.0 format": []byte(testFribbJSON),
+		"truncated":    valid[:len(valid)-1],
+		"flipped bit":  flipped,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			cachePath := filepath.Join(dir, "anime-map.bin")
+			legacy := filepath.Join(dir, "anime-list-mini.json")
+			for _, path := range []string{cachePath, legacy, legacy + ".etag"} {
+				if err := os.WriteFile(path, cached, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for restart, wantHits := range []int32{1, 0} {
+				mapper, hits := newTestMapper(t, testFribbJSON, WithMappingCachePath(cachePath))
+				res, err := mapper.Lookup(t.Context(), "movie", map[string]string{"tmdb": "90100"})
+				if err != nil || res.Primary().AniListID != 2100 || hits.Load() != wantHits {
+					t.Fatalf("start %d: got %+v, %v after %d downloads, want %d", restart, res, err, hits.Load(), wantHits)
+				}
+			}
+			if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
+				t.Fatalf("cache directory holds %v, %v; want only the index", files, err)
+			}
+		})
 	}
 }
 

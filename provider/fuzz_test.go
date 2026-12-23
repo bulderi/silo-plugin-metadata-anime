@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"math"
 	"net/url"
 	"sort"
@@ -20,12 +21,12 @@ func FuzzParseFribbMapping(f *testing.F) {
 	f.Add([]byte(`{"not":"an array"}`))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		idx, err := parseFribbMapping(data, 0)
+		idx, err := parseFribbMapping(bytes.NewReader(data), 0)
 		if err != nil || idx == nil {
 			return
 		}
 
-		movie := lookupMovie(idx, "90100", "tt2000100")
+		movie := lookupMovie(idx, map[string]string{"tmdb": "90100", "imdb": "tt2000100"})
 		if len(movie.Entries) > 1 {
 			t.Fatalf("lookupMovie returned %d entries, want <= 1", len(movie.Entries))
 		}
@@ -36,7 +37,7 @@ func FuzzParseFribbMapping(f *testing.F) {
 		}
 		_ = movie.Primary()
 
-		series := lookupSeries(idx, "70001", "80001", "tt1000001")
+		series := lookupSeries(idx, map[string]string{"tvdb": "70001", "tmdb": "80001", "imdb": "tt1000001"})
 		if len(series.Entries) > maxSeriesEntries {
 			t.Fatalf("lookupSeries returned %d entries, want <= %d", len(series.Entries), maxSeriesEntries)
 		}
@@ -44,6 +45,9 @@ func FuzzParseFribbMapping(f *testing.F) {
 			if e.AniListID <= 0 && e.MALID <= 0 {
 				t.Fatalf("series entry missing positive ID: %+v", e)
 			}
+		}
+		if again := decodeMappingIndex(idx.encode()); again == nil || !bytes.Equal(again.records, idx.records) || again.entryCount != idx.entryCount {
+			t.Fatal("index did not survive the disk cache format")
 		}
 		_ = series.AniListIDs()
 		_ = series.SeasonMap()
@@ -208,22 +212,11 @@ func FuzzHTTPSURLAndNormalizers(f *testing.F) {
 			}
 		}
 
-		if n := normalizeNumericID(raw); n != "" {
-			v, err := strconv.ParseInt(n, 10, 64)
-			if err != nil || v <= 0 {
-				t.Fatalf("normalizeNumericID(%q) = %q, want positive int64", raw, n)
-			}
+		if key := numericKey(keyTVDB, raw); key != 0 && (key>>60 != keyTVDB>>60 || key&maxKeyID == 0) {
+			t.Fatalf("numericKey(%q) = %#x, outside its namespace", raw, key)
 		}
-
-		if imdb := normalizeIMDbID(raw); imdb != "" {
-			if !strings.HasPrefix(imdb, "tt") || len(imdb) < 4 {
-				t.Fatalf("normalizeIMDbID(%q) = %q, invalid prefix/length", raw, imdb)
-			}
-			for i := 2; i < len(imdb); i++ {
-				if imdb[i] < '0' || imdb[i] > '9' {
-					t.Fatalf("normalizeIMDbID(%q) = %q, non-digit character", raw, imdb)
-				}
-			}
+		if key := imdbKey(raw); key != 0 && (key>>60 != keyIMDb>>60 || !strings.HasSuffix(strings.TrimSpace(raw), strconv.FormatUint(key&maxKeyID, 10)[1:])) {
+			t.Fatalf("imdbKey(%q) = %#x, does not match the ID", raw, key)
 		}
 
 		_ = cleanDescription(raw)
