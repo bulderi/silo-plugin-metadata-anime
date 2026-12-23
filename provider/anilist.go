@@ -556,7 +556,9 @@ func decodeAniListBatchResponse(body []byte) (map[int]*AniListMedia, []anilistGr
 	var decoded struct {
 		Data struct {
 			Page struct {
-				Media []*AniListMedia `json:"media"`
+				// An array drops surplus entries. A slice would let 8 MiB of
+				// empty objects decode into more than 1 GiB.
+				Media [anilistMaxBatchSize]*AniListMedia `json:"media"`
 			} `json:"Page"`
 		} `json:"data"`
 		Errors []anilistGraphQLError `json:"errors"`
