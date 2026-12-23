@@ -20,7 +20,7 @@ const (
 
 	malCacheTTL     = 30 * time.Minute
 	malMaxCacheSize = 2000
-	malMaxBodyBytes = 4 << 20
+	malMaxBodyBytes = 256 << 10 // one title without its cast
 	malDefaultPause = 60 * time.Second
 )
 

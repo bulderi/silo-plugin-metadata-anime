@@ -2,6 +2,8 @@ package provider
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -276,5 +278,35 @@ func TestUpstreamCannotFloodLogsAndErrors(t *testing.T) {
 	}
 	if logged.Len() == 0 || logged.Len() > 1024 {
 		t.Fatalf("a failed refresh logged %d bytes, want at most 1024", logged.Len())
+	}
+}
+
+// Cached answers live for 30 minutes, so one title must not hold megabytes.
+func TestResponseLimitFollowsRequestedTitles(t *testing.T) {
+	t.Parallel()
+	text := strings.Repeat("a", 1<<20)
+	anilist := testAniList(WithAniListBatchWindow(time.Millisecond))
+	anilist.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return respond(http.StatusOK, `{"data":{"Page":{"media":[{"id":1,"description":"`+text+`"}]}}}`), nil
+	})
+	if _, err := anilist.FetchMany(t.Context(), []int{1}); !errors.Is(err, ErrUnusableAnswer) {
+		t.Errorf("AniList: 1 MiB for one title gave %v, want ErrUnusableAnswer", err)
+	}
+	ids := make([]int, anilistMaxBatchSize)
+	for i := range ids {
+		ids[i] = i + 1
+	}
+	if media, err := anilist.FetchMany(context.Background(), ids); err != nil || media[1] == nil {
+		t.Errorf("AniList: 1 MiB for a full batch gave %v", err)
+	}
+
+	mal := testMAL()
+	mal.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return respond(http.StatusOK, `{"id":1,"synopsis":"`+text+`","data":{"mal_id":1,"synopsis":"`+text+`"}}`), nil
+	})
+	for _, clientID := range []string{"", "client-id"} {
+		if _, err := mal.Fetch(t.Context(), 1, clientID); !errors.Is(err, ErrUnusableAnswer) {
+			t.Errorf("MAL (official %v): 2 MiB for one title gave %v, want ErrUnusableAnswer", clientID != "", err)
+		}
 	}
 }

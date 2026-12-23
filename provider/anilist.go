@@ -24,7 +24,7 @@ const (
 	anilistMaxBatchSize = 50
 	anilistCacheTTL     = 30 * time.Minute
 	anilistMaxCacheSize = 2000
-	anilistMaxBodyBytes = 8 << 20
+	anilistMaxBodyBytes = 160 << 10 // per requested title; a large one is about 15 KiB
 	anilistBatchBudget  = 45 * time.Second
 	// Start safely paced for AniList's 30 req/min limit (26 req/min, burst 2, so
 	// at most ~28 requests can ever land inside a 60s window); adapts
@@ -516,11 +516,12 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 		return nil, fmt.Errorf("%w: AniList HTTP %d", ErrUnusableAnswer, resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, anilistMaxBodyBytes+1))
+	maxBytes := len(ids) * anilistMaxBodyBytes
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
 	if err != nil {
 		return nil, fmt.Errorf("%w: read AniList body: %s", ErrUnavailable, err.Error())
 	}
-	if len(body) > anilistMaxBodyBytes {
+	if len(body) > maxBytes {
 		return nil, fmt.Errorf("%w: AniList response too large", ErrUnusableAnswer)
 	}
 
