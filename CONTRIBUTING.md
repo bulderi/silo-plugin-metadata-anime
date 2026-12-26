@@ -50,7 +50,8 @@ Rerun the validation checks above. Before tagging a release, raise `version` in
 `manifest.json` following semantic versioning (patch for fixes, minor for
 features, major for changes requiring administrator action), and add a matching
 `## <version> — YYYY-MM-DD` section to `CHANGELOG.md`: the release workflow
-extracts release notes from that section and refuses a tag without one. Never
+extracts release notes from that section and refuses a tag without one. Then
+push the tag `v<version>`. Never
 edit `index.json` by hand — the release workflow generates it from the signed
 release binaries, and `TestCommittedIndex` verifies it.
 
