@@ -50,7 +50,7 @@ type Person struct {
 type Video struct {
 	ProviderKey string
 	Kind        string // "trailer"
-	Site        string // "youtube", "dailymotion"
+	Site        string // "youtube"
 	SiteKey     string
 	Name        string
 	IsOfficial  bool

@@ -59,20 +59,6 @@ func TestIndependentSources(t *testing.T) {
 		}
 	})
 
-	t.Run("Jikan rate limit during AniList outage", func(t *testing.T) {
-		c, _, _ := newMockProviderHarness(t, nil, respondStatus(http.StatusTooManyRequests))
-		c.SetConfig(cfg)
-		srv := httptest.NewServer(respondStatus(http.StatusServiceUnavailable))
-		defer srv.Close()
-		c.anilist = testAniList(WithAniListEndpoint(srv.URL))
-		if got, err := c.GetMetadata(ctx, req); got != nil || !errors.Is(err, ErrRateLimited) {
-			t.Fatalf("want rate limit, got %+v, %v", got, err)
-		}
-		if imgs, err := c.GetImages(ctx, art); imgs != nil || !errors.Is(err, ErrRateLimited) {
-			t.Fatalf("want rate limit for images, got %+v, %v", imgs, err)
-		}
-	})
-
 	t.Run("caller canceled during Jikan lookup", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -95,6 +81,29 @@ func TestPartialMetadataNeedsEnrichment(t *testing.T) {
 	got, err := c.GetMetadata(t.Context(), Request{ContentType: "series", ExternalIDs: map[string]string{"tvdb": "70001"}})
 	if got != nil || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("want outage for basic fields only, got %+v, %v", got, err)
+	}
+}
+
+func TestUnusableMALAnswerKeepsAniListData(t *testing.T) {
+	t.Parallel()
+	client, _, _ := newMockProviderHarness(t, sampleMultiSeasonAniList(), respondStatus(http.StatusBadRequest))
+	ids := map[string]string{"tvdb": "70001"}
+	for _, strict := range []bool{false, true} {
+		cfg := DefaultConfig()
+		cfg.EnableJikan, cfg.PreferRetries = true, strict
+		client.SetConfig(cfg)
+		if got, err := client.GetMetadata(t.Context(), Request{ContentType: "series", ExternalIDs: ids}); err != nil || got == nil || got.RatingSources[RatingSourceAniList].Score == 0 {
+			t.Errorf("strict %v: GetMetadata = %+v, %v; want the AniList data", strict, got, err)
+		}
+	}
+	if got, err := client.GetImages(t.Context(), ImageRequest{ContentType: "series", ExternalIDs: ids}); err != nil || len(got) == 0 {
+		t.Errorf("GetImages = %+v, %v; want the AniList artwork", got, err)
+	}
+	cfg := DefaultConfig()
+	cfg.EnableAniList, cfg.EnableJikan = false, true
+	client.SetConfig(cfg)
+	if _, err := client.GetMetadata(t.Context(), Request{ContentType: "series", ExternalIDs: ids}); !errors.Is(err, ErrUnusableAnswer) {
+		t.Errorf("without AniList data: %v, want ErrUnusableAnswer", err)
 	}
 }
 

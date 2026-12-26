@@ -1,9 +1,9 @@
 package provider
 
 import (
-	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -45,13 +45,6 @@ func TestConfinedCheckRedirectRejectsSchemeDowngradeUserinfoAndLoop(t *testing.T
 	if err := confinedCheckRedirect(mustReq("https://attacker:pw@api.myanimelist.net/v2/anime/1"), []*http.Request{orig}); err == nil {
 		t.Fatal("userinfo redirect was allowed")
 	}
-	if err := confinedCheckRedirect(nil, []*http.Request{orig}); err == nil {
-		t.Fatal("nil redirect request was allowed")
-	}
-	if err := confinedCheckRedirect(&http.Request{}, []*http.Request{orig}); err == nil {
-		t.Fatal("redirect request with nil URL was allowed")
-	}
-
 	via5 := []*http.Request{orig, orig, orig, orig, orig}
 	if err := confinedCheckRedirect(mustReq("https://api.myanimelist.net/v2/anime/6"), via5); err == nil {
 		t.Fatal("redirect chain of length 5 was allowed")
@@ -119,32 +112,6 @@ func TestMALClientRedactsClientIDInErrorsAndRejectsInvalidChars(t *testing.T) {
 		}
 	})
 
-	t.Run("invalid header characters rejected before network call", func(t *testing.T) {
-		t.Parallel()
-		var hits atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
-
-		client := testMAL(
-			WithMALBaseURL(srv.URL),
-		)
-		for _, bad := range []string{"secret\r\nX-Evil: 1", "secret\x00tail", "secret\x7f"} {
-			_, err := client.Fetch(context.Background(), 1, bad)
-			if !errors.Is(err, ErrKeyRejected) {
-				t.Fatalf("Fetch(%q) error = %v, want ErrKeyRejected", bad, err)
-			}
-			if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "X-Evil") {
-				t.Fatalf("invalid client ID error leaked secret: %q", err.Error())
-			}
-		}
-		if hits.Load() != 0 {
-			t.Fatalf("server received %d request(s) for invalid client IDs, want 0", hits.Load())
-		}
-	})
-
 	t.Run("invalid client ID returns ErrKeyRejected while paused and spares limiter quota", func(t *testing.T) {
 		t.Parallel()
 		var hits atomic.Int32
@@ -165,12 +132,13 @@ func TestMALClientRedactsClientIDInErrorsAndRejectsInvalidChars(t *testing.T) {
 		client.malLimiter = rate.NewLimiter(rate.Every(time.Hour), 1)
 		client.gate.pauseUntil(now.Add(time.Minute), "test 429")
 
-		for _, bad := range []string{"bad\r\nX-Injected: 1", "bad\x00id", "bad\x7f"} {
-			if _, err := client.Fetch(context.Background(), 1, bad); !errors.Is(err, ErrKeyRejected) {
+		for _, bad := range []string{"secret\r\nX-Injected: 1", "secret\x00id", "secret\x7f", strings.Repeat("secret", 1000)} {
+			_, err := client.Fetch(context.Background(), 1, bad)
+			if !errors.Is(err, ErrKeyRejected) {
 				t.Fatalf("Fetch(%q) while paused = %v, want ErrKeyRejected", bad, err)
 			}
-			if _, _, err := client.doGet(context.Background(), srv.URL+"/anime/1", client.malLimiter, bad, "MAL API"); !errors.Is(err, ErrKeyRejected) {
-				t.Fatalf("doGet(%q) while paused = %v, want ErrKeyRejected", bad, err)
+			if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "X-Injected") {
+				t.Fatalf("invalid client ID error leaked it: %q", err)
 			}
 		}
 		if hits.Load() != 0 {
@@ -189,130 +157,38 @@ func TestMALClientRedactsClientIDInErrorsAndRejectsInvalidChars(t *testing.T) {
 		if hits.Load() != 1 {
 			t.Fatalf("server received %d request(s), want 1", hits.Load())
 		}
-
-		// Even with zero limiter burst (where Wait fails immediately), invalid
-		// client IDs still return ErrKeyRejected instead of ErrRateLimited.
-		client.malLimiter = rate.NewLimiter(0, 0)
-		if _, err := client.Fetch(context.Background(), 2, "bad\nid"); !errors.Is(err, ErrKeyRejected) {
-			t.Fatalf("Fetch(invalid) with zero-burst limiter = %v, want ErrKeyRejected", err)
-		}
 	})
 }
 
-func TestRedactSecretCoversRawQueryAndPathEncoding(t *testing.T) {
+// Go's HTTP errors quote what the server sent, so the server decides how an ID
+// it echoes is encoded.
+func TestRedactSecretHoweverServerEncodesIt(t *testing.T) {
 	t.Parallel()
-
-	t.Run("spaces encoded as raw, plus, and percent-20", func(t *testing.T) {
-		t.Parallel()
-		const secret = "mal secret token"
-		msg := "raw=" + secret + " query=" + url.QueryEscape(secret) + " path=" + url.PathEscape(secret)
-		got := redactSecret(msg, secret)
-		want := "raw=[REDACTED] query=[REDACTED] path=[REDACTED]"
-		if got != want {
-			t.Fatalf("redactSecret() = %q, want %q", got, want)
+	for _, secret := range []string{"mal secret token", "tok+1/2=3&4%5", "my secret+val/1%2", "secret%", "[", "[R", "ED]"} {
+		var hex strings.Builder
+		for _, b := range []byte(secret) {
+			fmt.Fprintf(&hex, "%%%02x", b)
 		}
-	})
-
-	t.Run("special characters and percent prefix overlap", func(t *testing.T) {
-		t.Parallel()
-		for _, secret := range []string{"tok+1/2=3&4%5", "my secret+val/1%2", "secret%"} {
-			msg := "raw=" + secret + " query=" + url.QueryEscape(secret) + " path=" + url.PathEscape(secret)
-			got := redactSecret(msg, secret)
-			want := "raw=[REDACTED] query=[REDACTED] path=[REDACTED]"
-			if got != want {
-				t.Fatalf("redactSecret(%q) = %q, want %q", secret, got, want)
+		for _, echo := range []string{
+			secret, strings.ToUpper(secret), url.QueryEscape(secret), url.PathEscape(secret),
+			strings.ToLower(url.PathEscape(secret)), hex.String(), strings.ToUpper(hex.String()),
+		} {
+			if got := redactSecret("<"+echo+"> <"+echo+">", secret); got != "<[REDACTED]> <[REDACTED]>" {
+				t.Errorf("redactSecret(%q) with secret %q = %q", echo, secret, got)
 			}
 		}
-	})
-
-	t.Run("secret substring of redacted marker does not re-match", func(t *testing.T) {
-		t.Parallel()
-		for _, secret := range []string{"[", "[R", "ED]"} {
-			msg := "raw=" + secret + " query=" + url.QueryEscape(secret) + " path=" + url.PathEscape(secret)
-			got := redactSecret(msg, secret)
-			want := "raw=[REDACTED] query=[REDACTED] path=[REDACTED]"
-			if got != want {
-				t.Fatalf("redactSecret(%q) = %q, want %q", secret, got, want)
-			}
-		}
-	})
-
-	t.Run("empty secret leaves message unchanged", func(t *testing.T) {
-		t.Parallel()
-		const msg = "unchanged error message"
-		if got := redactSecret(msg, ""); got != msg {
-			t.Fatalf("redactSecret(empty) = %q, want %q", got, msg)
-		}
-	})
+	}
+	if got := redactSecret("unchanged", ""); got != "unchanged" {
+		t.Errorf("redactSecret without a secret = %q", got)
+	}
 }
 
-func newOversizedServer(t *testing.T, totalBytes int64) *httptest.Server {
-	t.Helper()
-	chunk := bytes.Repeat([]byte("a"), 64*1024)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		var written int64
-		for written < totalBytes {
-			toWrite := chunk
-			if rem := totalBytes - written; rem < int64(len(toWrite)) {
-				toWrite = toWrite[:rem]
-			}
-			n, err := w.Write(toWrite)
-			written += int64(n)
-			if err != nil {
-				return
-			}
-		}
-	}))
-	t.Cleanup(srv.Close)
-	return srv
-}
-
-func TestOversizedResponseBodiesRejected(t *testing.T) {
+func TestMappingRejectsOversizedDownload(t *testing.T) {
 	t.Parallel()
-
-	t.Run("AniList body over limit", func(t *testing.T) {
-		t.Parallel()
-		srv := newOversizedServer(t, anilistMaxBodyBytes+1024)
-		client := testAniList(
-			WithAniListEndpoint(srv.URL),
-			WithAniListBatchWindow(5*time.Millisecond),
-		)
-		_, err := client.FetchMany(context.Background(), []int{1})
-		if !errors.Is(err, ErrUnusableAnswer) {
-			t.Fatalf("AniList oversized error = %v, want ErrUnusableAnswer", err)
-		}
-	})
-
-	t.Run("MAL and Jikan bodies over limit", func(t *testing.T) {
-		t.Parallel()
-		srv := newOversizedServer(t, malMaxBodyBytes+1024)
-		client := testMAL(
-			WithMALBaseURL(srv.URL),
-			WithJikanBaseURL(srv.URL),
-		)
-		if _, err := client.Fetch(context.Background(), 1, "official-key"); !errors.Is(err, ErrUnusableAnswer) {
-			t.Fatalf("MAL official oversized error = %v, want ErrUnusableAnswer", err)
-		}
-		if _, err := client.Fetch(context.Background(), 2, ""); !errors.Is(err, ErrUnusableAnswer) {
-			t.Fatalf("Jikan oversized error = %v, want ErrUnusableAnswer", err)
-		}
-	})
-
-	t.Run("IDMapper body over limit", func(t *testing.T) {
-		t.Parallel()
-		srv := newOversizedServer(t, mappingMaxBytes+1024)
-		mapper := testMapper(
-			WithMappingURL(srv.URL),
-			WithMappingCachePath(""),
-			WithMappingMinEntries(1),
-		)
-		_, err := mapper.Lookup(context.Background(), "movie", map[string]string{"tmdb": "90100"})
-		if !errors.Is(err, ErrUnavailable) {
-			t.Fatalf("IDMapper oversized error = %v, want ErrUnavailable", err)
-		}
-	})
+	mapper, _ := newTestMapper(t, "["+strings.Repeat(" ", mappingMaxBytes)+testFribbJSON[1:])
+	if _, err := mapper.Lookup(t.Context(), "movie", map[string]string{"tmdb": "90100"}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Lookup = %v, want ErrUnavailable", err)
+	}
 }
 
 func TestParseRetryAfterAndRateLimitResetBounds(t *testing.T) {

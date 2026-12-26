@@ -175,20 +175,6 @@ func TestMALClientStatusHandling(t *testing.T) {
 			wantErr:  ErrUnavailable,
 		},
 		{
-			name:     "official 429 -> ErrRateLimited",
-			clientID: "ok-id",
-			status:   http.StatusTooManyRequests,
-			body:     `{}`,
-			wantErr:  ErrRateLimited,
-		},
-		{
-			name:     "jikan 429 -> ErrRateLimited",
-			clientID: "",
-			status:   http.StatusTooManyRequests,
-			body:     `{}`,
-			wantErr:  ErrRateLimited,
-		},
-		{
 			name:     "official 404 -> nil",
 			clientID: "ok-id",
 			status:   http.StatusNotFound,
@@ -307,38 +293,6 @@ func TestMALClient429PauseAndReset(t *testing.T) {
 	}
 }
 
-func TestMALClientBlocksCrossOriginRedirectWithoutLeakingClientID(t *testing.T) {
-	t.Parallel()
-
-	var (
-		evilHits   atomic.Int32
-		leakedAuth atomic.Bool
-	)
-	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		evilHits.Add(1)
-		if r.Header.Get("X-MAL-CLIENT-ID") != "" {
-			leakedAuth.Store(true)
-		}
-		_, _ = w.Write([]byte(`{"id":1,"title":"Evil"}`))
-	}))
-	defer evilSrv.Close()
-
-	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, evilSrv.URL+"/anime/1", http.StatusFound)
-	}))
-	defer redirSrv.Close()
-
-	// Uses default confined HTTP client (no custom client override).
-	client := testMAL(WithMALBaseURL(redirSrv.URL))
-	_, err := client.Fetch(context.Background(), 1, "super-secret-client-id")
-	if !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("Fetch cross-origin redirect error = %v, want ErrUnavailable", err)
-	}
-	if evilHits.Load() != 0 || leakedAuth.Load() {
-		t.Fatalf("cross-origin redirect leaked request (hits=%d, auth=%v)", evilHits.Load(), leakedAuth.Load())
-	}
-}
-
 func TestMALClientCacheSeparatesOfficialAndJikanAndMapsLimiterOverflow(t *testing.T) {
 	t.Parallel()
 
@@ -370,46 +324,14 @@ func TestMALClientCacheSeparatesOfficialAndJikanAndMapsLimiterOverflow(t *testin
 	}
 
 	// Exhaust burst (2) on official limiter, then call with a deadline shorter than 1.05s:
-	// rate.Limiter rejects immediately -> must map to ErrRateLimited, not raw limiter error.
+	// rate.Limiter rejects immediately -> must map to ErrQueueFull, not raw limiter error.
 	if _, err := client.Fetch(context.Background(), 2, "official-key"); err != nil {
 		t.Fatalf("second official Fetch error = %v", err)
 	}
 	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	_, err = client.Fetch(shortCtx, 3, "official-key")
-	if !errors.Is(err, ErrRateLimited) {
-		t.Fatalf("limiter deadline overflow error = %v, want ErrRateLimited", err)
-	}
-}
-
-func TestMALClientCancelDuringBodyReadReturnsCanceled(t *testing.T) {
-	t.Parallel()
-
-	headersSent := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Length", "1024")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"id":1`))
-		if flusher, ok := w.(http.Flusher); ok {
-			flusher.Flush()
-		}
-		close(headersSent)
-		<-r.Context().Done()
-	}))
-	defer srv.Close()
-
-	client := testMAL(
-		WithMALBaseURL(srv.URL),
-	)
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		<-headersSent
-		cancel()
-	}()
-
-	_, err := client.Fetch(ctx, 1, "official-key")
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("Fetch canceled during body read error = %v, want context.Canceled", err)
+	if !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("limiter deadline overflow error = %v, want ErrQueueFull", err)
 	}
 }

@@ -2,14 +2,13 @@ package provider
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
-	"net/url"
-	"slices"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,14 +32,8 @@ func confinedCheckRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 5 {
 		return errors.New("stopped after 5 redirects")
 	}
-	if req == nil || req.URL == nil {
-		return errors.New("redirect missing target URL")
-	}
 	if req.URL.User != nil {
 		return errors.New("blocked redirect with userinfo")
-	}
-	if len(via) == 0 || via[0] == nil || via[0].URL == nil {
-		return nil
 	}
 	orig := via[0].URL
 	if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
@@ -69,36 +62,34 @@ func parseRetryAfter(raw string, now time.Time, fallback time.Duration) time.Dur
 	return fallback
 }
 
+// isValidHeaderSecret reports whether v can be sent in a header. No real client
+// ID is longer than 1024 bytes.
 func isValidHeaderSecret(v string) bool {
 	for i := range len(v) {
 		if v[i] < 0x20 || v[i] >= 0x7f {
 			return false
 		}
 	}
-	return true
+	return len(v) <= 1024
 }
 
+// redactSecret hides secret with any of its characters percent-encoded or
+// escaped by %q, in any letter case. Go's HTTP errors quote what the server
+// sent, so the server decides how an ID it echoes is written.
 func redactSecret(msg, secret string) string {
 	if secret == "" {
 		return msg
 	}
-	variants := make([]string, 0, 3)
-	for _, candidate := range []string{secret, url.QueryEscape(secret), url.PathEscape(secret)} {
-		if candidate != "" && !slices.Contains(variants, candidate) {
-			variants = append(variants, candidate)
+	var b strings.Builder
+	b.WriteString("(?i)")
+	for _, char := range []byte(secret) {
+		fmt.Fprintf(&b, `(?:%%%02x|\\?%s`, char, regexp.QuoteMeta(string(rune(char))))
+		if char == ' ' {
+			b.WriteString(`|\+`)
 		}
+		b.WriteByte(')')
 	}
-	slices.SortFunc(variants, func(a, b string) int {
-		if len(a) != len(b) {
-			return cmp.Compare(len(b), len(a))
-		}
-		return cmp.Compare(a, b)
-	})
-	pairs := make([]string, 0, len(variants)*2)
-	for _, v := range variants {
-		pairs = append(pairs, v, "[REDACTED]")
-	}
-	return strings.NewReplacer(pairs...).Replace(msg)
+	return regexp.MustCompile(b.String()).ReplaceAllLiteralString(msg, "[REDACTED]")
 }
 
 // pauseGate tracks a monotonic rate-limit pause window and logs each pause
@@ -150,6 +141,28 @@ func maintenancePage(body []byte) bool {
 	}
 	page := strings.ToLower(string(body))
 	return strings.Contains(page, "maintenance") || strings.Contains(page, "service unavailable")
+}
+
+// readAnswer returns the body of a successful answer of at most maxBytes. The
+// caller has already handled the statuses that mean something to it alone.
+func readAnswer(resp *http.Response, source string, maxBytes int, secret string) ([]byte, error) {
+	if sourceUnavailable(resp.StatusCode) {
+		return nil, fmt.Errorf("%w: %s HTTP %d", ErrUnavailable, source, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: %s HTTP %d", ErrUnusableAnswer, source, resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: read %s body: %s", ErrUnavailable, source, redactSecret(err.Error(), secret))
+	}
+	if len(body) > maxBytes {
+		return nil, fmt.Errorf("%w: %s response too large", ErrUnusableAnswer, source)
+	}
+	if maintenancePage(body) {
+		return nil, fmt.Errorf("%w: %s maintenance page", ErrUnavailable, source)
+	}
+	return body, nil
 }
 
 // unmarshalAnswer decodes an upstream answer. It replaces NUL characters,

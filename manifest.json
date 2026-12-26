@@ -51,7 +51,7 @@
           "imdb"
         ],
         "lookup_images": true,
-        "bulk_lookup_limit": 50,
+        "bulk_lookup_limit": 20,
         "default_priority": {
           "movie": 9,
           "series": 9,
@@ -177,7 +177,7 @@
           {
             "key": "include_trailers",
             "label": "Include trailers",
-            "description": "Adds YouTube/Dailymotion trailers from AniList or MAL during full metadata refreshes.",
+            "description": "Adds YouTube trailers from AniList or MAL during full metadata refreshes.",
             "control": "ADMIN_FORM_CONTROL_SWITCH",
             "default_value": true
           },

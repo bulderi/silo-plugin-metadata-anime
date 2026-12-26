@@ -389,39 +389,6 @@ func TestClientAnimeMovieWithAniListAndMAL(t *testing.T) {
 	}
 }
 
-func TestClientNonAnimeSkipsWithZeroUpstreamCalls(t *testing.T) {
-	t.Parallel()
-	client, alHits, malHits := newMockProviderHarness(t, sampleMultiSeasonAniList(), nil)
-	cfg := DefaultConfig()
-	cfg.EnableJikan = true
-	client.SetConfig(cfg)
-
-	got, err := client.GetMetadata(context.Background(), Request{
-		ContentType: "movie",
-		ExternalIDs: map[string]string{"tmdb": "578", "imdb": "tt0073195"},
-	})
-	if err != nil {
-		t.Fatalf("GetMetadata(non-anime) error = %v", err)
-	}
-	if got != nil {
-		t.Fatalf("GetMetadata(non-anime) = %+v, want nil", got)
-	}
-
-	imgs, err := client.GetImages(context.Background(), ImageRequest{
-		ContentType: "series",
-		ExternalIDs: map[string]string{"tvdb": "81189"},
-	})
-	if err != nil {
-		t.Fatalf("GetImages(non-anime) error = %v", err)
-	}
-	if len(imgs) != 0 {
-		t.Fatalf("GetImages(non-anime) = %+v, want empty", imgs)
-	}
-	if alHits.Load() != 0 || malHits.Load() != 0 {
-		t.Fatalf("non-anime made upstream calls: anilist=%d mal=%d, want 0 and 0", alHits.Load(), malHits.Load())
-	}
-}
-
 func TestClientGetImagesPerSeasonAndSeries(t *testing.T) {
 	t.Parallel()
 	client, _, _ := newMockProviderHarness(t, sampleMultiSeasonAniList(), nil)
@@ -659,8 +626,36 @@ func TestClientImagesWithoutPrimaryAniListID(t *testing.T) {
 		ContentType: "series",
 		ExternalIDs: map[string]string{"tvdb": "70001"},
 	})
-	if err != nil || len(images) != 1 || images[0].Kind != "poster" || images[0].SeasonNumber == nil || *images[0].SeasonNumber != 2 {
-		t.Fatalf("expected only a season 2 poster, got %+v, %v", images, err)
+	if err != nil || len(images) != 0 {
+		t.Fatalf("a later season's poster could become the series', got %+v, %v", images, err)
+	}
+	// Nor does a banner make a later poster safe.
+	banner := sampleMultiSeasonAniList()
+	delete(banner[2001], "coverImage")
+	bannerOnly, _, _ := newMockProviderHarness(t, banner, nil)
+	images, err = bannerOnly.GetImages(t.Context(), ImageRequest{ContentType: "series", ExternalIDs: map[string]string{"tvdb": "70001"}})
+	if err != nil || len(images) != 1 || images[0].Kind != "banner" {
+		t.Fatalf("expected only the banner, got %+v, %v", images, err)
+	}
+	// With a poster from MAL, the later season's is safe to offer.
+	withMAL, _, _ := newMockProviderWithMapping(t, mapping, sampleMultiSeasonAniList(), func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"mal_id":3001,"images":{"jpg":{"large_image_url":"https://example.org/s1.jpg"}}}}`))
+	})
+	cfg := DefaultConfig()
+	cfg.EnableJikan = true
+	withMAL.SetConfig(cfg)
+	images, err = withMAL.GetImages(t.Context(), ImageRequest{ContentType: "series", ExternalIDs: map[string]string{"tvdb": "70001"}})
+	if err != nil || len(images) != 2 || images[0].SeasonNumber != nil || images[1].SeasonNumber == nil {
+		t.Fatalf("expected MAL's poster before the season 2 poster, got %+v, %v", images, err)
+	}
+	season := 2
+	images, err = client.GetImages(t.Context(), ImageRequest{
+		ContentType:  "series",
+		ExternalIDs:  map[string]string{"tvdb": "70001"},
+		SeasonNumber: &season,
+	})
+	if err != nil || len(images) != 1 || images[0].SeasonNumber == nil || *images[0].SeasonNumber != 2 {
+		t.Fatalf("expected the season 2 poster on request, got %+v, %v", images, err)
 	}
 }
 
@@ -669,14 +664,92 @@ func TestSeriesPremiereWithPartialPrimaryDate(t *testing.T) {
 	primary := &AniListMedia{StartDate: AniListDate{Year: 2020, Month: 10}}
 	later := &AniListMedia{StartDate: AniListDate{Year: 2022, Month: 4, Day: 10}}
 	entries := []*AniListMedia{primary, later}
-	got := buildResult(contentKindSeries, primary, entries, nil, DefaultConfig())
+	got := buildResult(contentKindSeries, primary, entries, nil, seasonCoverage{last: true}, DefaultConfig())
 	if got.Year != 2020 || got.FirstAirDate != "" {
 		t.Errorf("partial premiere: year=%d date=%q", got.Year, got.FirstAirDate)
 	}
 	mal := &MALMedia{StartDate: "2020-10-03"}
-	got = buildResult(contentKindSeries, primary, entries, mal, DefaultConfig())
+	got = buildResult(contentKindSeries, primary, entries, mal, seasonCoverage{last: true}, DefaultConfig())
 	if got.FirstAirDate != mal.StartDate {
 		t.Errorf("expected MAL premiere, got %q", got.FirstAirDate)
+	}
+}
+
+// The MAL record is season 1's, which says nothing about how a longer series
+// ended.
+func TestSeriesEndComesFromTheLastSeason(t *testing.T) {
+	t.Parallel()
+	ended := &MALMedia{Score: 8, Status: "Finished Airing", EndDate: "2013-09-28"}
+	airing := &MALMedia{Score: 8, Status: "Currently Airing"}
+	season := func(status string, start int, end AniListDate) *AniListMedia {
+		return &AniListMedia{Status: status, StartDate: AniListDate{Year: start}, EndDate: end}
+	}
+	full := season("FINISHED", 2013, AniListDate{2013, 9, 28})
+	one, many, noLast := seasonCoverage{one: true, last: true}, seasonCoverage{last: true}, seasonCoverage{}
+	for name, tc := range map[string]struct {
+		seasons      seasonCoverage
+		media        []*AniListMedia
+		mal          *MALMedia
+		status, last string
+	}{
+		"one season from MAL":               {one, nil, ended, "Ended", "2013-09-28"},
+		"first of many ended, from MAL":     {many, nil, ended, "", ""},
+		"first of many airing, from MAL":    {many, nil, airing, "Continuing", ""},
+		"last season's day unknown":         {many, []*AniListMedia{full, season("FINISHED", 2017, AniListDate{Year: 2017})}, ended, "Ended", ""},
+		"last season's end unknown":         {many, []*AniListMedia{full, season("FINISHED", 2017, AniListDate{})}, ended, "Ended", ""},
+		"nothing known about a season":      {many, []*AniListMedia{full, season("FINISHED", 0, AniListDate{})}, ended, "Ended", ""},
+		"two seasons in one year, one open": {many, []*AniListMedia{full, season("FINISHED", 2013, AniListDate{Year: 2013})}, ended, "Ended", ""},
+		"early season's end unknown":        {many, []*AniListMedia{season("FINISHED", 1998, AniListDate{}), full}, ended, "Ended", "2013-09-28"},
+		"early season's day unknown":        {many, []*AniListMedia{season("FINISHED", 1998, AniListDate{Year: 1998}), full}, ended, "Ended", "2013-09-28"},
+		"canceled season never aired":       {many, []*AniListMedia{full, season("CANCELLED", 0, AniListDate{})}, ended, "Ended", "2013-09-28"},
+		"seasons listed out of order":       {many, []*AniListMedia{full, season("FINISHED", 2012, AniListDate{2012, 1, 1})}, ended, "Ended", "2013-09-28"},
+		"AniList knows no last season":      {noLast, []*AniListMedia{full}, ended, "", ""},
+		"one season, MAL fills in the date": {one, []*AniListMedia{season("FINISHED", 2013, AniListDate{Year: 2013})}, ended, "Ended", "2013-09-28"},
+	} {
+		got := buildResult(contentKindSeries, nil, tc.media, tc.mal, tc.seasons, DefaultConfig())
+		if got.ShowStatus != tc.status || got.LastAirDate != tc.last {
+			t.Errorf("%s: status %q, last aired %q; want %q, %q", name, got.ShowStatus, got.LastAirDate, tc.status, tc.last)
+		}
+	}
+}
+
+func TestSeriesWithoutItsLastSeasonOnAniListHasNoEnd(t *testing.T) {
+	t.Parallel()
+	const mapping = `[
+		{"type":"TV","tvdb_id":70001,"anilist_id":2001,"season":{"tvdb":1}},
+		{"type":"TV","tvdb_id":70001,"mal_id":3002,"season":{"tvdb":2}}
+	]`
+	client, _, _ := newMockProviderWithMapping(t, mapping, sampleMultiSeasonAniList(), func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"mal_id":3001,"status":"Finished Airing","aired":{"to":"2021-03-27"}}}`))
+	})
+	for _, withMAL := range []bool{false, true} {
+		cfg := DefaultConfig()
+		cfg.EnableJikan = withMAL
+		client.SetConfig(cfg)
+		got, err := client.GetMetadata(t.Context(), Request{ContentType: "series", ExternalIDs: map[string]string{"tvdb": "70001"}})
+		if err != nil || got == nil || got.ShowStatus != "" || got.LastAirDate != "" {
+			t.Fatalf("with MAL %v: GetMetadata = %+v, %v; want no status or last air date", withMAL, got, err)
+		}
+	}
+}
+
+func TestStudiosListMainOnesFirst(t *testing.T) {
+	t.Parallel()
+	media := func(edges string) *AniListMedia {
+		var m AniListMedia
+		if err := json.Unmarshal([]byte(`{"studios":{"edges":[`+edges+`]}}`), &m); err != nil {
+			t.Fatal(err)
+		}
+		return &m
+	}
+	const producer = `{"isMain":true,"node":{"name":"Producer"}}`
+	first := media(producer + `,{"node":{"name":"Support","isAnimationStudio":true}},{"isMain":true,"node":{"name":"Main","isAnimationStudio":true}}`)
+	second := media(`{"isMain":true,"node":{"name":" MAIN ","isAnimationStudio":true}},{"isMain":true,"node":{"name":"Other","isAnimationStudio":true}}`)
+	if got, want := collectAniListStudios([]*AniListMedia{first, second}), []string{"Main", "Other", "Support"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("studios = %q, want %q", got, want)
+	}
+	if got, want := collectAniListStudios([]*AniListMedia{media(producer), media(producer)}), []string{"Producer"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("studios without an animation studio = %q, want %q", got, want)
 	}
 }
 
@@ -701,6 +774,15 @@ func TestSeriesTrailerFallback(t *testing.T) {
 	if len(got.Videos) != 2 || got.Videos[0].SiteKey != "ytPrimary" ||
 		got.Videos[1].Name != "Black Knight Season 2 - Trailer" || got.Videos[1].SiteKey != "ytS2Trailer" {
 		t.Fatalf("expected primary MAL trailer followed by named season trailer, got %+v", got.Videos)
+	}
+}
+
+func TestDailymotionTrailerDoesNotHideYouTube(t *testing.T) {
+	t.Parallel()
+	primary := &AniListMedia{ID: 1, Trailer: &AniListTrailer{Site: "dailymotion", ID: "x8abc"}}
+	got := collectVideos(primary, []*AniListMedia{primary}, &MALMedia{ID: 2, TrailerYouTube: "ytPrimary"})
+	if len(got) != 1 || got[0].Site != "youtube" || got[0].SiteKey != "ytPrimary" {
+		t.Errorf("trailers = %+v, want MAL's YouTube one", got)
 	}
 }
 

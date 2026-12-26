@@ -20,7 +20,14 @@ var (
 	videoKeyRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 )
 
-func buildResult(kind contentKind, primary *AniListMedia, alMedia []*AniListMedia, malMedia *MALMedia, cfg Config) *Result {
+// seasonCoverage says what the media reveal about how a series ended.
+type seasonCoverage struct {
+	one  bool // the title maps to a single entry, so MAL's is also the last
+	last bool // AniList answered for the last entry
+}
+
+// buildResult merges the media of one title. malMedia belongs to its first entry.
+func buildResult(kind contentKind, primary *AniListMedia, alMedia []*AniListMedia, malMedia *MALMedia, seasons seasonCoverage, cfg Config) *Result {
 	res := &Result{
 		RatingSources: make(map[string]RatingSource, 2),
 	}
@@ -56,9 +63,12 @@ func buildResult(kind contentKind, primary *AniListMedia, alMedia []*AniListMedi
 
 	if len(alMedia) > 0 {
 		if kind == contentKindSeries {
-			res.ShowStatus = aggregateSeriesStatus(alMedia)
-			if res.ShowStatus == "Ended" {
+			status := aggregateSeriesStatus(alMedia)
+			if status == "Ended" && seasons.last {
 				res.LastAirDate = latestEndDate(alMedia)
+			}
+			if status != "Ended" || seasons.last {
+				res.ShowStatus = status
 			}
 		}
 		if score, votes := aggregateAniListRating(primary, alMedia, cfg.MultiSeasonRating); score > 0 {
@@ -76,17 +86,9 @@ func buildResult(kind contentKind, primary *AniListMedia, alMedia []*AniListMedi
 	}
 
 	if malMedia != nil {
-		if malMedia.Score > 0 {
-			score := math.Round(malMedia.Score*100) / 10 // 0-10 -> 0-100 rounded to 0.1
-			if score > 100 {
-				score = 100
-			}
-			if score > 0 {
-				res.RatingSources[RatingSourceMyAnimeList] = RatingSource{
-					Score: score,
-					Votes: malMedia.ScoredBy,
-				}
-			}
+		// 0-10 -> 0-100 rounded to 0.1
+		if score := min(math.Round(malMedia.Score*100)/10, 100); score > 0 {
+			res.RatingSources[RatingSourceMyAnimeList] = RatingSource{Score: score, Votes: malMedia.ScoredBy}
 		}
 		if res.OriginalTitle == "" {
 			res.OriginalTitle = firstNonEmpty(malMedia.TitleJapanese, malMedia.Title)
@@ -114,10 +116,11 @@ func buildResult(kind contentKind, primary *AniListMedia, alMedia []*AniListMedi
 			if res.FirstAirDate == "" {
 				res.FirstAirDate = malMedia.StartDate
 			}
-			if res.ShowStatus == "" {
-				res.ShowStatus = normalizeMALStatus(malMedia.Status)
+			// That the first season ended says nothing about later ones.
+			if status := normalizeMALStatus(malMedia.Status); res.ShowStatus == "" && (status != "Ended" || seasons.one) {
+				res.ShowStatus = status
 			}
-			if res.ShowStatus == "Ended" && res.LastAirDate == "" {
+			if res.ShowStatus == "Ended" && res.LastAirDate == "" && seasons.one {
 				res.LastAirDate = malMedia.EndDate
 			}
 		}
@@ -147,14 +150,8 @@ func buildResult(kind contentKind, primary *AniListMedia, alMedia []*AniListMedi
 // numbers (a different scale) are never mixed with votes. When no season has
 // vote counts, it falls back to Popularity (or equal weights).
 func aggregateAniListRating(primary *AniListMedia, entries []*AniListMedia, mode string) (float64, int64) {
-	if len(entries) == 0 {
-		return 0, 0
-	}
 	if mode == MultiSeasonFirstSeason {
 		return primary.Score(), primary.VoteCount()
-	}
-	if len(entries) == 1 {
-		return entries[0].Score(), entries[0].VoteCount()
 	}
 
 	var (
@@ -187,48 +184,26 @@ func aggregateAniListRating(primary *AniListMedia, entries []*AniListMedia, mode
 	return 0, 0
 }
 
+// collectAniListStudios lists animation studios, main ones first. Without any, it
+// falls back to the main producers.
 func collectAniListStudios(entries []*AniListMedia) []string {
 	var mainAnim, otherAnim, producers []string
-	seen := make(map[string]struct{})
-	addUnique := func(dst *[]string, name string) {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			return
-		}
-		key := strings.ToLower(name)
-		if _, dup := seen[key]; dup {
-			return
-		}
-		seen[key] = struct{}{}
-		*dst = append(*dst, name)
-	}
-
 	for _, m := range entries {
 		for _, edge := range m.Studios.Edges {
-			if edge.Node.IsAnimationStudio && edge.IsMain {
-				addUnique(&mainAnim, edge.Node.Name)
+			switch {
+			case edge.Node.IsAnimationStudio && edge.IsMain:
+				mainAnim = append(mainAnim, edge.Node.Name)
+			case edge.Node.IsAnimationStudio:
+				otherAnim = append(otherAnim, edge.Node.Name)
+			case edge.IsMain:
+				producers = append(producers, edge.Node.Name)
 			}
 		}
 	}
-	for _, m := range entries {
-		for _, edge := range m.Studios.Edges {
-			if edge.Node.IsAnimationStudio && !edge.IsMain {
-				addUnique(&otherAnim, edge.Node.Name)
-			}
-		}
+	if studios := cleanStringList(append(mainAnim, otherAnim...)); len(studios) > 0 {
+		return studios
 	}
-	out := append(mainAnim, otherAnim...)
-	if len(out) > 0 {
-		return out
-	}
-	for _, m := range entries {
-		for _, edge := range m.Studios.Edges {
-			if edge.IsMain {
-				addUnique(&producers, edge.Node.Name)
-			}
-		}
-	}
-	return producers
+	return cleanStringList(producers)
 }
 
 func collectAniListTags(entries []*AniListMedia, minRank int, hideSpoilers bool, maxTags int) []string {
@@ -380,15 +355,13 @@ func mapAniListStaffRole(role string) string {
 	}
 }
 
-func aniListTrailer(m *AniListMedia) (string, string) {
-	if m == nil || m.Trailer == nil {
-		return "", ""
+// aniListTrailer returns the key of a YouTube trailer. Silo shows no trailers
+// from Dailymotion, the only other site AniList uses.
+func aniListTrailer(m *AniListMedia) string {
+	if m == nil || m.Trailer == nil || !strings.EqualFold(strings.TrimSpace(m.Trailer.Site), "youtube") {
+		return ""
 	}
-	site := strings.ToLower(strings.TrimSpace(m.Trailer.Site))
-	if site != "youtube" && site != "dailymotion" {
-		return "", ""
-	}
-	return site, validVideoKey(m.Trailer.ID)
+	return validVideoKey(m.Trailer.ID)
 }
 
 func validVideoKey(raw string) string {
@@ -403,7 +376,7 @@ func collectVideos(primary *AniListMedia, entries []*AniListMedia, mal *MALMedia
 	var out []Video
 	seen := make(map[string]struct{})
 	// Only a usable primary trailer takes precedence over MAL.
-	if _, key := aniListTrailer(primary); key == "" && mal != nil && validVideoKey(mal.TrailerYouTube) != "" {
+	if aniListTrailer(primary) == "" && mal != nil && validVideoKey(mal.TrailerYouTube) != "" {
 		out = append(out, Video{
 			ProviderKey: fmt.Sprintf("mal:%d:%s", mal.ID, mal.TrailerYouTube),
 			Kind:        "trailer",
@@ -412,18 +385,14 @@ func collectVideos(primary *AniListMedia, entries []*AniListMedia, mal *MALMedia
 			Name:        "Official Trailer",
 			IsOfficial:  true,
 		})
-		seen["youtube|"+mal.TrailerYouTube] = struct{}{}
+		seen[mal.TrailerYouTube] = struct{}{}
 	}
 	for _, m := range entries {
-		site, key := aniListTrailer(m)
-		if key == "" {
+		key := aniListTrailer(m)
+		if _, dup := seen[key]; key == "" || dup {
 			continue
 		}
-		dedup := site + "|" + key
-		if _, dup := seen[dedup]; dup {
-			continue
-		}
-		seen[dedup] = struct{}{}
+		seen[key] = struct{}{}
 		name := "Official Trailer"
 		if m != primary || len(entries) > 1 {
 			if title := firstNonEmpty(m.Title.English, m.Title.Romaji, m.Title.Native); title != "" {
@@ -435,7 +404,7 @@ func collectVideos(primary *AniListMedia, entries []*AniListMedia, mal *MALMedia
 		out = append(out, Video{
 			ProviderKey: fmt.Sprintf("anilist:%d:%s", m.ID, key),
 			Kind:        "trailer",
-			Site:        site,
+			Site:        "youtube",
 			SiteKey:     key,
 			Name:        name,
 			IsOfficial:  true,
@@ -454,15 +423,28 @@ func firstYear(m *AniListMedia) int {
 	return 0
 }
 
+// latestEndDate returns when the last season ended, or "" when one without a full
+// end date may have ended later.
 func latestEndDate(entries []*AniListMedia) string {
-	best := ""
+	latest, openYear := "", 0
 	for _, m := range entries {
-		d := m.EndDate.FormatISO()
-		if d != "" && (best == "" || d > best) {
-			best = d
+		if end := m.EndDate.FormatISO(); end != "" {
+			latest = max(latest, end)
+			continue
 		}
+		year := max(m.EndDate.Year, m.StartDate.Year)
+		if year <= 0 {
+			if strings.EqualFold(strings.TrimSpace(m.Status), "CANCELLED") {
+				continue // It never aired.
+			}
+			return ""
+		}
+		openYear = max(openYear, year)
 	}
-	return best
+	if latest != "" && yearFromDate(latest) <= openYear {
+		return ""
+	}
+	return latest
 }
 
 func aggregateSeriesStatus(entries []*AniListMedia) string {

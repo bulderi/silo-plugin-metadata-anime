@@ -27,8 +27,7 @@ Works out of the box with **zero API keys required**.
   ufotable, Kyoto Animation, Studio Ghibli) deduplicated across seasons.
 - **Title aliases, cast/staff, and trailers.** Romaji, native Japanese, and
   alternate titles for search; Japanese voice actors and key staff (director,
-  creator, series composition, composer) on full refreshes; YouTube and
-  Dailymotion trailers.
+  creator, series composition, composer) on full refreshes; YouTube trailers.
 - **Artwork and per-season posters.** AniList cover art and wide banners, plus
   per-season posters exposed through Silo's `GetImages` artwork picker.
 - **Zero-cost skip for non-anime libraries.** Uses the daily
@@ -73,10 +72,10 @@ amd64, and FreeBSD arm64, and signed with GitHub build provenance attestations.
 
 ## Good to know
 
-- **Never identifies or restructures shows.** `Search`, `GetSeasons`,
-  `GetEpisodes`, and `GetPersonDetail` always return empty, and `GetMetadata`
-  never emits `ProviderId` or `ProviderIds`. TVDB/TMDB remains the sole owner
-  of identity, titles, seasons, and episode numbering.
+- **Never identifies or restructures shows.** `Search` always returns empty, the
+  plugin offers no seasons, episodes, or people, and `GetMetadata` never emits
+  `ProviderId` or `ProviderIds`. TVDB/TMDB remains the sole owner of identity,
+  titles, seasons, and episode numbering.
 - **Fill-empty semantics.** Silo keeps the primary provider's scalar fields
   (overview, dates, runtime, poster) when already populated, unions studios and
   keywords, and merges rating sources per key.
@@ -90,7 +89,12 @@ amd64, and FreeBSD arm64, and signed with GitHub build provenance attestations.
   retries over partial metadata** under **Metadata sources**. This returns a
   retryable error instead of partial metadata and can pause the entire bulk
   pass. The setting applies to all metadata requests. The artwork picker
-  still shows available images.
+  still shows available images. A MyAnimeList answer that makes no sense is
+  skipped when AniList has data, with or without this option, and the title is
+  not retried for it.
+- **A series' end comes from its last season.** MyAnimeList decides that a series
+  has ended, and when, only if it maps to a single entry. The last air date stays
+  empty when a season without a full end date may have ended later.
 - **Rate-limit friendly.** AniList lookups coalesce into batches of up to 50
   IDs per GraphQL request, stay paced below AniList's per-minute limit (`26/min`,
   burst `2`, adapting automatically to `X-RateLimit-Limit`), await short
@@ -104,15 +108,12 @@ amd64, and FreeBSD arm64, and signed with GitHub build provenance attestations.
 
 ## For developers
 
-- **Plugin ID:** `bulderi.anime-metadata`
-- **Capability:** `metadata_provider.v1`, id `anime`, with
-  `lookup_provider_ids: ["tvdb", "tmdb", "imdb"]`, `lookup_images: true`,
-  `bulk_lookup_limit: 50`, and `default_priority: {"movie": 9, "series": 9, "season": 9}`
-  (`season` enables per-season posters in Silo's season image picker while
-  `GetSeasons` remains a no-op so TVDB/TMDB season structure is untouched)
-- **Declared rating sources:**
-  - `anilist` (`AniList`, scale 100, percent)
-  - `myanimelist` (`MAL` / `MyAnimeList`, scale 10)
+[manifest.json](manifest.json) declares the plugin ID, the capability, and the
+rating sources. The `season` priority enables per-season posters in Silo's season
+image picker; the plugin never changes the season structure. Silo looks up
+`bulk_lookup_limit` titles at once and gives each 30 seconds, and MyAnimeList
+allows about one request a second, so a higher limit would leave titles without
+a MyAnimeList rating.
 
 ### What it maps
 
@@ -135,8 +136,9 @@ list such as aliases or studios. If only basic fields such as year, status or
 language are available, the plugin returns the retryable error.
 
 When both sources fail, a rate limit takes priority over an outage. A malformed
-MAL response preserves an earlier retryable AniList error. Rejected MAL
-credentials and caller cancellation take precedence. With **Prefer retries
+MAL response preserves an earlier retryable AniList error, and is skipped when
+AniList has answered. Rejected MAL credentials and caller cancellation take
+precedence. With **Prefer retries
 over partial metadata** enabled, a temporary AniList failure ends the metadata
 lookup immediately, without contacting MAL.
 
@@ -150,11 +152,11 @@ a miss from a retryable problem:
 
 | Failure | gRPC Status |
 |---|---|
-| Upstream rate limit hit (HTTP/GraphQL 429, active pause, or limiter wait exceeding deadline) | `RESOURCE_EXHAUSTED` |
+| Upstream rate limit hit (HTTP/GraphQL 429, active pause, or an AniList queue longer than 45 seconds) | `RESOURCE_EXHAUSTED` |
 | Configured MAL Client ID rejected (HTTP 401 or 403) | `UNAUTHENTICATED` |
 | Upstream unreachable, HTTP 5xx or 408, public API 403, recognized HTML maintenance page, blocked cross-origin redirect, or mapping fetch failure without cache | `UNAVAILABLE` |
 | AniList GraphQL 5xx, 408, 403, or `Internal Server Error` without a status | `UNAVAILABLE` |
-| Unusable or oversized upstream response | `INTERNAL` |
+| Unusable or oversized upstream response, or no time left in the plugin's own MyAnimeList queue | `INTERNAL` |
 | Caller context canceled or deadline exceeded | `CANCELED` / `DEADLINE_EXCEEDED` |
 
 ### Build and test
@@ -171,12 +173,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full validation checklist.
 
 ### Release
 
-Bump `version` in `manifest.json`, add a matching `## <version> — YYYY-MM-DD`
-section to [CHANGELOG.md](CHANGELOG.md), and push tag `v<version>`. The release
-workflow runs CI checks, builds every platform binary, signs `checksums.txt`
-with Sigstore build provenance (`plugin.sigstore.json`), generates `index.json`
-via `cmd/genindex`, publishes the GitHub Release, and updates `index.json` on
-`main`.
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to cut a release. Pushing its tag
+runs the CI checks, builds and signs every platform, publishes the GitHub
+release, and updates `index.json` on `main`.
 
 To verify a release binary:
 

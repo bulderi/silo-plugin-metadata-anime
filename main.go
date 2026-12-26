@@ -29,6 +29,11 @@ var version string
 //go:embed manifest.json
 var manifestJSON []byte
 
+// metadataServer answers only Search, GetMetadata and GetImages; the embedded
+// server reports the other RPCs as unimplemented. Silo then asks another provider
+// for a person, where an empty answer would count as not found. It never asks
+// this plugin for seasons or episodes, which takes an ID of the plugin's own, or
+// to resolve images, since the plugin only returns https URLs.
 type metadataServer struct {
 	pluginv1.UnimplementedMetadataProviderServer
 	client *provider.Client
@@ -57,11 +62,7 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 		return &pluginv1.GetMetadataResponse{}, nil
 	}
 
-	item, err := metadataItemFromResult(result, req.GetItemType())
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "encode metadata item: %v", err)
-	}
-	return &pluginv1.GetMetadataResponse{Item: item}, nil
+	return &pluginv1.GetMetadataResponse{Item: metadataItemFromResult(result, req.GetItemType())}, nil
 }
 
 func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesRequest) (*pluginv1.GetImagesResponse, error) {
@@ -78,9 +79,6 @@ func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesR
 	if err != nil {
 		return nil, lookupStatus(err)
 	}
-	if len(images) == 0 {
-		return &pluginv1.GetImagesResponse{}, nil
-	}
 	records := make([]*pluginv1.ImageRecord, 0, len(images))
 	for _, img := range images {
 		rec := &pluginv1.ImageRecord{
@@ -96,37 +94,6 @@ func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesR
 	return &pluginv1.GetImagesResponse{Images: records}, nil
 }
 
-// ResolveImageURL echoes valid remote HTTPS URLs unchanged; AniList and MAL
-// artwork URLs are directly fetchable by Silo.
-func (s *metadataServer) ResolveImageURL(_ context.Context, req *pluginv1.ResolveImageURLRequest) (*pluginv1.ResolveImageURLResponse, error) {
-	if u := provider.ValidHTTPSURL(req.GetPath()); u != "" {
-		return &pluginv1.ResolveImageURLResponse{Url: u}, nil
-	}
-	return &pluginv1.ResolveImageURLResponse{}, nil
-}
-
-func (s *metadataServer) ResolveImageURLs(_ context.Context, req *pluginv1.ResolveImageURLsRequest) (*pluginv1.ResolveImageURLsResponse, error) {
-	resolved := make(map[string]string, len(req.GetPaths()))
-	for _, raw := range req.GetPaths() {
-		if u := provider.ValidHTTPSURL(raw); u != "" {
-			resolved[raw] = u
-		}
-	}
-	return &pluginv1.ResolveImageURLsResponse{Urls: resolved}, nil
-}
-
-func (s *metadataServer) GetPersonDetail(context.Context, *pluginv1.GetPersonDetailRequest) (*pluginv1.GetPersonDetailResponse, error) {
-	return &pluginv1.GetPersonDetailResponse{}, nil
-}
-
-func (s *metadataServer) GetSeasons(context.Context, *pluginv1.GetSeasonsRequest) (*pluginv1.GetSeasonsResponse, error) {
-	return &pluginv1.GetSeasonsResponse{}, nil
-}
-
-func (s *metadataServer) GetEpisodes(context.Context, *pluginv1.GetEpisodesRequest) (*pluginv1.GetEpisodesResponse, error) {
-	return &pluginv1.GetEpisodesResponse{}, nil
-}
-
 func lookupStatus(err error) error {
 	var code codes.Code
 	switch {
@@ -140,7 +107,7 @@ func lookupStatus(err error) error {
 		code = codes.Unauthenticated
 	case errors.Is(err, provider.ErrUnavailable):
 		code = codes.Unavailable
-	case errors.Is(err, provider.ErrUnusableAnswer):
+	case errors.Is(err, provider.ErrUnusableAnswer), errors.Is(err, provider.ErrQueueFull):
 		code = codes.Internal
 	default:
 		return err
@@ -164,6 +131,19 @@ func newClient() *provider.Client {
 	return provider.NewClient(userAgent, nil)
 }
 
+// set stores the setting under key in dst, unless it is missing or of another type.
+func set[T any](settings map[string]any, key string, dst *T) {
+	if v, ok := settings[key].(T); ok {
+		*dst = v
+	}
+}
+
+func setInt(settings map[string]any, key string, dst *int) {
+	number := float64(*dst)
+	set(settings, key, &number)
+	*dst = int(number)
+}
+
 func configFromEntries(entries []*pluginv1.ConfigEntry) provider.Config {
 	cfg := provider.DefaultConfig()
 	for _, entry := range entries {
@@ -173,46 +153,20 @@ func configFromEntries(entries []*pluginv1.ConfigEntry) provider.Config {
 		m := entry.GetValue().AsMap()
 		switch entry.GetKey() {
 		case "sources":
-			if v, ok := m["prefer_retries"].(bool); ok {
-				cfg.PreferRetries = v
-			}
-			if v, ok := m["anilist"].(bool); ok {
-				cfg.EnableAniList = v
-			}
-			if v, ok := m["mal_jikan"].(bool); ok {
-				cfg.EnableJikan = v
-			}
-			if v, ok := m["mal_client_id"].(string); ok {
-				cfg.MALClientID = strings.TrimSpace(v)
-			}
+			set(m, "prefer_retries", &cfg.PreferRetries)
+			set(m, "anilist", &cfg.EnableAniList)
+			set(m, "mal_jikan", &cfg.EnableJikan)
+			set(m, "mal_client_id", &cfg.MALClientID)
 		case "enrichment":
-			if v, ok := m["include_tags"].(bool); ok {
-				cfg.IncludeTags = v
-			}
-			if v, ok := m["min_tag_rank"].(float64); ok {
-				cfg.MinTagRank = int(v)
-			}
-			if v, ok := m["hide_spoiler_tags"].(bool); ok {
-				cfg.HideSpoilerTags = v
-			}
-			if v, ok := m["max_tags"].(float64); ok {
-				cfg.MaxTags = int(v)
-			}
-			if v, ok := m["include_studios"].(bool); ok {
-				cfg.IncludeStudios = v
-			}
-			if v, ok := m["include_artwork"].(bool); ok {
-				cfg.IncludeArtwork = v
-			}
-			if v, ok := m["include_people"].(bool); ok {
-				cfg.IncludePeople = v
-			}
-			if v, ok := m["include_trailers"].(bool); ok {
-				cfg.IncludeTrailers = v
-			}
-			if v, ok := m["multi_season_rating"].(string); ok {
-				cfg.MultiSeasonRating = v
-			}
+			set(m, "include_tags", &cfg.IncludeTags)
+			setInt(m, "min_tag_rank", &cfg.MinTagRank)
+			set(m, "hide_spoiler_tags", &cfg.HideSpoilerTags)
+			setInt(m, "max_tags", &cfg.MaxTags)
+			set(m, "include_studios", &cfg.IncludeStudios)
+			set(m, "include_artwork", &cfg.IncludeArtwork)
+			set(m, "include_people", &cfg.IncludePeople)
+			set(m, "include_trailers", &cfg.IncludeTrailers)
+			set(m, "multi_season_rating", &cfg.MultiSeasonRating)
 		}
 	}
 	return cfg.Normalize()
@@ -221,16 +175,7 @@ func configFromEntries(entries []*pluginv1.ConfigEntry) provider.Config {
 // metadataItemFromResult converts a provider.Result into Silo's protobuf wire
 // type. ProviderId and ProviderIds are intentionally left empty so this
 // enrichment provider never modifies an item's primary identity.
-func metadataItemFromResult(result *provider.Result, itemType string) (*pluginv1.MetadataItem, error) {
-	ratings, err := ratingsStruct(result.RatingSources)
-	if err != nil {
-		return nil, err
-	}
-	extra, err := metadataStruct(result)
-	if err != nil {
-		return nil, err
-	}
-
+func metadataItemFromResult(result *provider.Result, itemType string) *pluginv1.MetadataItem {
 	aliases := make([]*pluginv1.TitleAlias, 0, len(result.TitleAliases))
 	for _, a := range result.TitleAliases {
 		aliases = append(aliases, &pluginv1.TitleAlias{
@@ -278,44 +223,42 @@ func metadataItemFromResult(result *provider.Result, itemType string) (*pluginv1
 		Genres:           result.Genres,
 		Studios:          result.Studios,
 		Status:           result.ShowStatus,
-		Ratings:          ratings,
-		Metadata:         extra,
+		Ratings:          ratingsStruct(result.RatingSources),
+		Metadata:         metadataStruct(result),
 		People:           people,
 		Videos:           videos,
 		PosterPath:       result.PosterURL,
-	}, nil
+	}
 }
 
-func metadataStruct(result *provider.Result) (*structpb.Struct, error) {
+func metadataStruct(result *provider.Result) *structpb.Struct {
 	if len(result.Keywords) == 0 {
-		return nil, nil
+		return nil
 	}
-	kw := make([]any, len(result.Keywords))
-	for i, k := range result.Keywords {
-		kw[i] = k
+	keywords := &structpb.ListValue{}
+	for _, keyword := range result.Keywords {
+		keywords.Values = append(keywords.Values, structpb.NewStringValue(keyword))
 	}
-	return structpb.NewStruct(map[string]any{"keywords": kw})
+	return newStruct("keywords", structpb.NewListValue(keywords))
 }
 
-func ratingsStruct(sources map[string]provider.RatingSource) (*structpb.Struct, error) {
+func ratingsStruct(sources map[string]provider.RatingSource) *structpb.Struct {
 	if len(sources) == 0 {
-		return nil, nil
+		return nil
 	}
-	perSource := make(map[string]any, len(sources))
+	perSource := &structpb.Struct{Fields: map[string]*structpb.Value{}}
 	for name, source := range sources {
-		if source.Score <= 0 {
-			continue
-		}
-		entry := map[string]any{"score": source.Score}
+		entry := newStruct("score", structpb.NewNumberValue(source.Score))
 		if source.Votes > 0 {
-			entry["votes"] = float64(source.Votes)
+			entry.Fields["votes"] = structpb.NewNumberValue(float64(source.Votes))
 		}
-		perSource[name] = entry
+		perSource.Fields[name] = structpb.NewStructValue(entry)
 	}
-	if len(perSource) == 0 {
-		return nil, nil
-	}
-	return structpb.NewStruct(map[string]any{"sources": perSource})
+	return newStruct("sources", structpb.NewStructValue(perSource))
+}
+
+func newStruct(key string, value *structpb.Value) *structpb.Struct {
+	return &structpb.Struct{Fields: map[string]*structpb.Value{key: value}}
 }
 
 // externalIDs returns the nonempty string values with normalized keys.

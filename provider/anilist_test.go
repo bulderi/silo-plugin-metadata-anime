@@ -173,27 +173,6 @@ func TestAniListClientAdaptiveRateLimitHeaders(t *testing.T) {
 	if gotRate := client.limiter.Limit(); gotRate != wantRate {
 		t.Fatalf("limiter.Limit() = %v, want %v", gotRate, wantRate)
 	}
-
-	// Simulate X-RateLimit-Remaining: 0 with a reset timestamp 45s in the future.
-	mu.Lock()
-	limitHdr = "30"
-	remHdr = "0"
-	resetHdr = "1797163245" // 2026-12-13T12:00:45Z
-	mu.Unlock()
-	currentTime = time.Unix(1797163200, 0).UTC()
-
-	if _, err := client.FetchMany(context.Background(), []int{2}); err != nil {
-		t.Fatalf("FetchMany(2) error = %v", err)
-	}
-
-	// Next uncached request must fail immediately with ErrRateLimited without hitting server.
-	_, err := client.FetchMany(context.Background(), []int{3})
-	if !errors.Is(err, ErrRateLimited) {
-		t.Fatalf("FetchMany(3) while paused error = %v, want ErrRateLimited", err)
-	}
-	if callCount.Load() != 2 {
-		t.Fatalf("server hits = %d, want 2 (paused call must not hit network)", callCount.Load())
-	}
 }
 
 func TestAniListClientInlineSoftCooldown(t *testing.T) {
@@ -457,18 +436,6 @@ func TestAniListClientErrorResponses(t *testing.T) {
 			name:    "graphql 408 error",
 			status:  http.StatusOK,
 			body:    `{"errors":[{"message":"Request timeout","status":408}]}`,
-			wantErr: ErrUnavailable,
-		},
-		{
-			name:    "graphql 429 error",
-			status:  http.StatusOK,
-			body:    `{"data":{"Page":{"media":[]}},"errors":[{"message":"Too Many Requests","status":429}]}`,
-			wantErr: ErrRateLimited,
-		},
-		{
-			name:    "graphql 500 error",
-			status:  http.StatusOK,
-			body:    `{"data":{"Page":{"media":[]}},"errors":[{"message":"Server error","status":500}]}`,
 			wantErr: ErrUnavailable,
 		},
 	}

@@ -3,8 +3,8 @@ package provider
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -92,15 +92,12 @@ func (c *MALClient) ResetPause() {
 // Fetch retrieves one anime by MyAnimeList ID. When clientID is non-empty it
 // queries official MAL API v2; otherwise it uses public Jikan v4.
 func (c *MALClient) Fetch(ctx context.Context, malID int, clientID string) (*MALMedia, error) {
-	if malID <= 0 {
-		return nil, nil
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	clientID = strings.TrimSpace(clientID)
-	if err := validateClientID(clientID, "MAL API"); err != nil {
-		return nil, err
+	if !isValidHeaderSecret(clientID) {
+		return nil, fmt.Errorf("%w: invalid MAL client ID", ErrKeyRejected)
 	}
 	key := malCacheKey{id: malID, official: clientID != ""}
 
@@ -125,27 +122,14 @@ func (c *MALClient) Fetch(ctx context.Context, malID int, clientID string) (*MAL
 	return media, nil
 }
 
-func validateClientID(clientID, label string) error {
-	if clientID != "" && !isValidHeaderSecret(clientID) {
-		return fmt.Errorf("%w: %s invalid client ID", ErrKeyRejected, label)
-	}
-	return nil
-}
-
-func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter, clientID, label string) ([]byte, bool, error) {
-	if err := validateClientID(clientID, label); err != nil {
-		return nil, false, err
-	}
+func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter, clientID, label string) (body []byte, notFound bool, err error) {
 	if err := c.gate.check(c.now()); err != nil {
 		return nil, false, err
 	}
-	if err := limiter.Wait(ctx); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, false, ctxErr
-		}
-		return nil, false, fmt.Errorf("%w: %s", ErrRateLimited, err.Error())
+	if err := waitForTurn(ctx, limiter); err != nil {
+		return nil, false, err
 	}
-	// Re-check pause after waking from limiter.Wait so queued requests never
+	// Re-check pause after waking from the limiter so queued requests never
 	// hit an upstream that just returned HTTP 429.
 	if err := c.gate.check(c.now()); err != nil {
 		return nil, false, err
@@ -163,9 +147,6 @@ func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, false, ctxErr
-		}
 		return nil, false, fmt.Errorf("%w: %s", ErrUnavailable, redactSecret(err.Error(), clientID))
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -179,26 +160,23 @@ func (c *MALClient) doGet(ctx context.Context, url string, limiter *rate.Limiter
 		wait := parseRetryAfter(resp.Header.Get("Retry-After"), c.now(), malDefaultPause)
 		c.gate.pauseUntil(c.now().Add(wait), label+" HTTP 429")
 		return nil, false, ErrRateLimited
-	case sourceUnavailable(resp.StatusCode):
-		return nil, false, fmt.Errorf("%w: %s HTTP %d", ErrUnavailable, label, resp.StatusCode)
-	case resp.StatusCode != http.StatusOK:
-		return nil, false, fmt.Errorf("%w: %s HTTP %d", ErrUnusableAnswer, label, resp.StatusCode)
 	}
+	body, err = readAnswer(resp, label, malMaxBodyBytes, clientID)
+	return body, false, err
+}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, malMaxBodyBytes+1))
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, false, ctxErr
-		}
-		return nil, false, fmt.Errorf("%w: read %s body: %s", ErrUnavailable, label, redactSecret(err.Error(), clientID))
+// waitForTurn waits for the limiter, but leaves a sixth of the caller's time for
+// the request itself. A caller the queue has no room for fails at once.
+func waitForTurn(ctx context.Context, limiter *rate.Limiter) error {
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-time.Until(deadline)/6))
+		defer cancel()
 	}
-	if len(body) > malMaxBodyBytes {
-		return nil, false, fmt.Errorf("%w: %s response too large", ErrUnusableAnswer, label)
+	if err := limiter.Wait(ctx); err != nil {
+		return fmt.Errorf("%w: %s", ErrQueueFull, err.Error())
 	}
-	if maintenancePage(body) {
-		return nil, false, fmt.Errorf("%w: %s maintenance page", ErrUnavailable, label)
-	}
-	return body, false, nil
+	return nil
 }
 
 func (c *MALClient) fetchOfficial(ctx context.Context, malID int, clientID string) (*MALMedia, error) {
@@ -354,33 +332,28 @@ func extractNamedItems(items []malNamedItem) []string {
 	return out
 }
 
+// normalizeDatePrefix returns the YYYY-MM-DD that raw starts with, or "".
+// PostgreSQL has no year 0, which Go accepts.
 func normalizeDatePrefix(raw string) string {
 	raw = strings.TrimSpace(raw)
-	if len(raw) < 10 || raw[4] != '-' || raw[7] != '-' {
+	if len(raw) < 10 {
 		return ""
 	}
-	prefix := raw[:10]
-	if yearFromDate(prefix) <= 0 {
+	if day, err := time.Parse(time.DateOnly, raw[:10]); err != nil || day.Year() == 0 {
 		return ""
 	}
-	if _, err := time.Parse("2006-01-02", prefix); err != nil {
-		return ""
-	}
-	return prefix
+	return raw[:10]
 }
 
+// yearFromDate reads the year of a possibly partial date such as "2009-04".
 func yearFromDate(raw string) int {
 	raw = strings.TrimSpace(raw)
 	if len(raw) < 4 {
 		return 0
 	}
-	var year int
-	for i := range 4 {
-		c := raw[i]
-		if c < '0' || c > '9' {
-			return 0
-		}
-		year = year*10 + int(c-'0')
+	year, err := strconv.ParseUint(raw[:4], 10, 16)
+	if err != nil {
+		return 0
 	}
-	return year
+	return int(year)
 }

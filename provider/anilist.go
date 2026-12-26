@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -150,9 +149,6 @@ func (m *AniListMedia) Score() float64 {
 
 // BestCoverURL returns the highest-resolution AniList cover URL available.
 func (m *AniListMedia) BestCoverURL() string {
-	if m == nil {
-		return ""
-	}
 	if u := strings.TrimSpace(m.CoverImage.ExtraLarge); u != "" {
 		return u
 	}
@@ -307,9 +303,6 @@ func newAniListClient(userAgent string, transport http.RoundTripper) *AniListCli
 // FetchMany retrieves AniList media records for the given AniList IDs, serving
 // warm cache hits immediately and coalescing cold IDs into 50-item GraphQL batches.
 func (c *AniListClient) FetchMany(ctx context.Context, ids []int) (map[int]*AniListMedia, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -344,9 +337,6 @@ func (c *AniListClient) join(ids []int) (map[int]*AniListMedia, map[int]*anilist
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, id := range ids {
-		if id <= 0 {
-			continue
-		}
 		if media, ok := c.cache.get(id, now); !ok {
 			missing = append(missing, id)
 		} else if media != nil {
@@ -513,24 +503,9 @@ func (c *AniListClient) fetchBatch(ctx context.Context, ids []int) (map[int]*Ani
 	}
 	c.observeRateHeaders(resp.Header)
 
-	if sourceUnavailable(resp.StatusCode) {
-		return nil, fmt.Errorf("%w: AniList HTTP %d", ErrUnavailable, resp.StatusCode)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: AniList HTTP %d", ErrUnusableAnswer, resp.StatusCode)
-	}
-
-	maxBytes := len(ids) * anilistMaxBodyBytes
-	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
+	body, err := readAnswer(resp, "AniList", len(ids)*anilistMaxBodyBytes, "")
 	if err != nil {
-		return nil, fmt.Errorf("%w: read AniList body: %s", ErrUnavailable, err.Error())
-	}
-	if len(body) > maxBytes {
-		return nil, fmt.Errorf("%w: AniList response too large", ErrUnusableAnswer)
-	}
-
-	if maintenancePage(body) {
-		return nil, fmt.Errorf("%w: AniList maintenance page", ErrUnavailable)
+		return nil, err
 	}
 	out, gqlErrs, err := decodeAniListBatchResponse(body)
 	if err != nil {

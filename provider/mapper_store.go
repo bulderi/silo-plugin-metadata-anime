@@ -208,10 +208,17 @@ func (m *IDMapper) ensureIndex(ctx context.Context) (*mappingIndex, error) {
 	earlierFailure := m.failure.Load()
 	select {
 	case m.refreshing <- struct{}{}:
-		defer func() { <-m.refreshing }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+
+	inBackground := false
+	release := func() { <-m.refreshing }
+	defer func() {
+		if !inBackground {
+			release()
+		}
+	}()
 
 	now := m.now()
 	idx, ok := m.currentIndex(now)
@@ -240,12 +247,21 @@ func (m *IDMapper) ensureIndex(ctx context.Context) (*mappingIndex, error) {
 	m.lastAttempt = now
 	m.mu.Unlock()
 
-	fresh, err := m.fetchRemote(ctx, idx)
+	// An older index answers at once, however long the download takes.
+	if idx != nil {
+		inBackground = true
+		refreshCtx := context.WithoutCancel(ctx)
+		go func() {
+			defer release()
+			if _, err := m.refresh(refreshCtx, idx, now); err != nil {
+				log.Printf("anime-metadata: mapping refresh failed (%s); keeping cached index (%d entries)", ErrorText(err), idx.entryCount)
+			}
+		}()
+		return idx, nil
+	}
+
+	fresh, err := m.refresh(ctx, nil, now)
 	if err != nil {
-		if idx != nil {
-			log.Printf("anime-metadata: mapping refresh failed (%s); keeping cached index (%d entries)", ErrorText(err), idx.entryCount)
-			return idx, nil
-		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
@@ -253,7 +269,16 @@ func (m *IDMapper) ensureIndex(ctx context.Context) (*mappingIndex, error) {
 		m.failure.Store(&err)
 		return nil, err
 	}
-	if fresh == idx {
+	return fresh, nil
+}
+
+// refresh downloads the index unless old is still current, and puts it to use.
+func (m *IDMapper) refresh(ctx context.Context, old *mappingIndex, now time.Time) (*mappingIndex, error) {
+	fresh, err := m.fetchRemote(ctx, old)
+	if err != nil {
+		return nil, err
+	}
+	if fresh == old {
 		if m.cacheDirTrusted() {
 			_ = os.Chtimes(m.cachePath, now, now) // Restarts within a day skip the request too.
 		}

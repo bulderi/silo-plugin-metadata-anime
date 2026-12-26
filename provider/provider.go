@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 )
@@ -97,10 +99,20 @@ func (f *transientFailure) recordOrReturn(ctx context.Context, err error) error 
 	if f.err != nil && errors.Is(err, ErrUnusableAnswer) {
 		return f.err
 	}
-	if errors.Is(err, ErrRateLimited) || errors.Is(err, ErrUnavailable) {
+	if errors.Is(err, ErrRateLimited) || errors.Is(err, ErrUnavailable) || errors.Is(err, ErrQueueFull) {
 		if f.err == nil || errors.Is(err, ErrRateLimited) {
 			f.err = err
 		}
+		return nil
+	}
+	return err
+}
+
+// optionalAnswer drops an unusable MAL answer when AniList has data. Asking again
+// rarely helps, and failing the lookup would lose that data every time.
+func optionalAnswer(err error, haveData bool) error {
+	if haveData && errors.Is(err, ErrUnusableAnswer) {
+		log.Printf("anime-metadata: continuing without MAL: %s", ErrorText(err))
 		return nil
 	}
 	return err
@@ -131,6 +143,7 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 	var failure transientFailure
 	var primary *AniListMedia
 	var orderedAniList []*AniListMedia
+	seasons := seasonCoverage{one: len(mapping.Entries) == 1}
 	if cfg.EnableAniList {
 		alIDs := mapping.AniListIDs()
 		if len(alIDs) > 0 {
@@ -142,6 +155,7 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 				return nil, failure.err
 			}
 			primary = fetched[mapping.Primary().AniListID]
+			seasons.last = fetched[mapping.Entries[len(mapping.Entries)-1].AniListID] != nil
 			for _, id := range alIDs {
 				if m := fetched[id]; m != nil {
 					orderedAniList = append(orderedAniList, m)
@@ -158,7 +172,7 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 		}
 		if malID > 0 {
 			fetched, err := c.fetchMAL(ctx, malID, cfg.MALClientID, len(orderedAniList) > 0 && !cfg.PreferRetries)
-			if err := failure.recordOrReturn(ctx, err); err != nil {
+			if err := failure.recordOrReturn(ctx, optionalAnswer(err, len(orderedAniList) > 0)); err != nil {
 				return nil, err
 			}
 			malMedia = fetched
@@ -169,7 +183,7 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 		return nil, failure.err
 	}
 
-	result := buildResult(kind, primary, orderedAniList, malMedia, cfg)
+	result := buildResult(kind, primary, orderedAniList, malMedia, seasons, cfg)
 	if failure.err != nil && (cfg.PreferRetries || !result.hasPartialEnrichment()) {
 		return nil, failure.err
 	}
@@ -199,7 +213,7 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 
 	var failure transientFailure
 	seenURL := make(map[string]struct{})
-	var images []Image
+	var images, laterSeasons []Image
 	addImage := func(img Image) {
 		img.URL = ValidHTTPSURL(img.URL)
 		if img.URL == "" {
@@ -243,7 +257,7 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 					addImage(Image{Kind: "poster", URL: m.BestCoverURL()})
 					addImage(Image{Kind: "banner", URL: m.BannerImage})
 				case kind == contentKindSeries && known:
-					addImage(Image{Kind: "poster", URL: m.BestCoverURL(), SeasonNumber: &season})
+					laterSeasons = append(laterSeasons, Image{Kind: "poster", URL: m.BestCoverURL(), SeasonNumber: &season})
 				}
 			}
 		}
@@ -251,7 +265,7 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 
 	if cfg.UseMAL() && malID > 0 {
 		m, err := c.fetchMAL(ctx, malID, cfg.MALClientID, len(images) > 0)
-		if err := failure.recordOrReturn(ctx, err); err != nil {
+		if err := failure.recordOrReturn(ctx, optionalAnswer(err, len(images) > 0)); err != nil {
 			return nil, err
 		}
 		if m != nil {
@@ -263,6 +277,13 @@ func (c *Client) GetImages(ctx context.Context, req ImageRequest) ([]Image, erro
 		}
 	}
 
+	// Silo's refresh ignores the season, so without a poster of the series itself
+	// one of these would become it.
+	if slices.ContainsFunc(images, func(img Image) bool { return img.Kind == "poster" }) {
+		for _, img := range laterSeasons {
+			addImage(img)
+		}
+	}
 	if len(images) == 0 {
 		return nil, failure.err
 	}

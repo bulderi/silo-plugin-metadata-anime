@@ -171,3 +171,148 @@ func TestMappingOutageIsSharedByWaitingLookups(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+// bulkClient maps TVDB IDs 1-60 to AniList and MAL IDs of the same number.
+func bulkClient(delay time.Duration) *Client {
+	var requests atomic.Int32
+	anilist := fakeAniList(&requests, delay)
+	client := NewClient("test", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Host {
+		case "graphql.anilist.co":
+			return anilist.RoundTrip(r)
+		case "api.jikan.moe":
+			time.Sleep(delay)
+			return respond(http.StatusOK, `{"data":{"mal_id":1,"score":8}}`), nil
+		}
+		var entries []map[string]any
+		for id := range 60 {
+			entries = append(entries, map[string]any{"type": "TV", "tvdb_id": id + 1, "anilist_id": id + 1, "mal_id": id + 1})
+		}
+		body, err := json.Marshal(entries)
+		return respond(http.StatusOK, string(body)), err
+	}))
+	client.mapper.cachePath, client.mapper.minEntries = "", 1
+	return client
+}
+
+// Silo starts bulk_lookup_limit lookups at once and gives each 30 seconds. MAL
+// allows about one request a second.
+func TestBulkPageGetsEveryMALRating(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const page = 20 // bulk_lookup_limit in manifest.json
+		client := bulkClient(time.Second)
+		cfg := DefaultConfig()
+		cfg.EnableJikan = true
+		client.SetConfig(cfg)
+		var wg sync.WaitGroup
+		for id := range page {
+			wg.Go(func() {
+				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+				defer cancel()
+				got, err := client.GetMetadata(ctx, Request{ContentType: "series", ExternalIDs: map[string]string{"tvdb": fmt.Sprint(id + 1)}})
+				if err != nil || len(got.RatingSources) != 2 {
+					t.Errorf("title %d = %+v, %v; want both ratings", id+1, got, err)
+				}
+			})
+		}
+		wg.Wait()
+	})
+}
+
+// A full queue here is not a limit upstream reported, so it must not end Silo's
+// bulk pass. AniList data, when there is some, still arrives.
+func TestFullMALQueueIsNoRateLimit(t *testing.T) {
+	for _, withAniList := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			client := bulkClient(time.Second)
+			cfg := DefaultConfig()
+			cfg.EnableAniList, cfg.EnableJikan = withAniList, true
+			client.SetConfig(cfg)
+			var rated, unrated atomic.Int32
+			var wg sync.WaitGroup
+			for id := range 60 {
+				wg.Go(func() {
+					ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+					defer cancel()
+					got, err := client.GetMetadata(ctx, Request{ContentType: "series", ExternalIDs: map[string]string{"tvdb": fmt.Sprint(id + 1)}})
+					switch {
+					case err == nil && got.RatingSources[RatingSourceMyAnimeList].Score > 0:
+						rated.Add(1)
+					case withAniList && err == nil && got.RatingSources[RatingSourceAniList].Score > 0,
+						!withAniList && errors.Is(err, ErrQueueFull):
+						unrated.Add(1)
+					default:
+						t.Errorf("AniList %v, title %d: %+v, %v", withAniList, id+1, got, err)
+					}
+				})
+			}
+			wg.Wait()
+			if rated.Load() < 20 || unrated.Load() == 0 {
+				t.Errorf("AniList %v: %d with a MAL rating, %d without", withAniList, rated.Load(), unrated.Load())
+			}
+		})
+	}
+}
+
+// Lookups already waiting for their turn must not run into an active 429 pause.
+func TestQueuedMALLookupsRespectAPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var hits atomic.Int32
+		client := newMALClient("test", roundTripFunc(func(*http.Request) (*http.Response, error) {
+			hits.Add(1)
+			time.Sleep(100 * time.Millisecond)
+			return respond(http.StatusTooManyRequests, ""), nil
+		}))
+		var wg sync.WaitGroup
+		for id := range 6 {
+			wg.Go(func() {
+				if _, err := client.Fetch(t.Context(), id+1, ""); !errors.Is(err, ErrRateLimited) {
+					t.Errorf("Fetch(%d) = %v, want ErrRateLimited", id+1, err)
+				}
+			})
+		}
+		wg.Wait()
+		if hits.Load() != 2 { // The limiter's burst.
+			t.Errorf("%d requests, want only the 2 sent before the 429", hits.Load())
+		}
+	})
+}
+
+// However slow the download is, an older map answers at once and the new one is
+// used when it arrives.
+func TestStaleMapAnswersWhileItRefreshes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests atomic.Int32
+		body := testFribbJSON
+		m := newIDMapper("test", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			requests.Add(1)
+			select {
+			case <-time.After(25 * time.Second):
+				return respond(http.StatusOK, body), nil
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		}))
+		m.cachePath, m.minEntries = "", 1
+		lookup := func(want time.Duration, wantID int) {
+			t.Helper()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel() // Must not end a refresh this lookup started.
+			start := time.Now()
+			got, err := m.Lookup(ctx, contentKindSeries, map[string]string{"tvdb": "70001"})
+			if err != nil || got.Primary().AniListID != wantID || time.Since(start) != want {
+				t.Errorf("lookup = %+v, %v after %s; want ID %d after %s", got, err, time.Since(start), wantID, want)
+			}
+		}
+		lookup(25*time.Second, 2001)
+		body = `[{"type":"TV","tvdb_id":70001,"anilist_id":5}]`
+		time.Sleep(mappingRefreshInterval)
+		lookup(0, 2001)
+		lookup(0, 2001)
+		time.Sleep(30 * time.Second)
+		lookup(0, 5)
+		if n := requests.Load(); n != 2 {
+			t.Errorf("requests = %d, want 2", n)
+		}
+	})
+}

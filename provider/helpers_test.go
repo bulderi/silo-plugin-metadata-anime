@@ -22,6 +22,12 @@ func testMapper(opts ...MapperOption) *IDMapper {
 	return configured(newIDMapper("test", nil), opts)
 }
 
+// waitForRefresh returns once no refresh of the ID map is running.
+func waitForRefresh(m *IDMapper) {
+	m.refreshing <- struct{}{}
+	<-m.refreshing
+}
+
 func testAniList(opts ...AniListOption) *AniListClient {
 	return configured(newAniListClient("test", nil), opts)
 }

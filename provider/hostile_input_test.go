@@ -105,7 +105,9 @@ func TestMappingWithoutUsableIDsKeepsPreviousCache(t *testing.T) {
 
 	now = now.Add(2 * mappingRefreshInterval)
 	for _, attempt := range []string{"refresh", "restart"} {
-		res, err := start(entries("renamed_id")).Lookup(t.Context(), "series", ids)
+		mapper := start(entries("renamed_id"))
+		res, err := mapper.Lookup(t.Context(), "series", ids)
+		waitForRefresh(mapper)
 		if err != nil || res.Primary().AniListID != 7 {
 			t.Fatalf("%s with a mapping that lacks usable IDs = %+v, %v; want the previous index", attempt, res, err)
 		}
@@ -241,25 +243,8 @@ func TestTrailerKeysCannotAlterTheVideoURL(t *testing.T) {
 	}
 }
 
-func TestUpstreamCannotFloodLogsAndErrors(t *testing.T) {
+func TestFailedRefreshCannotFloodTheLog(t *testing.T) {
 	huge := strings.Repeat("1", 1<<16)
-	for name, body := range map[string]string{
-		"GraphQL message": `{"errors":[{"status":500,"message":"` + huge + `"}]}`,
-		"JSON number":     `{"data":{"Page":{"media":[{"id":` + huge + `}]}}}`,
-	} {
-		client := testAniList(WithAniListBatchWindow(time.Millisecond))
-		client.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
-			return respond(http.StatusOK, body), nil
-		})
-		_, err := client.FetchMany(t.Context(), []int{1})
-		if err == nil {
-			t.Fatalf("%s: no error", name)
-		}
-		if got := len(ErrorText(err)); got == 0 || got > 1024 {
-			t.Errorf("%s: error text is %d bytes, want at most 1024", name, got)
-		}
-	}
-
 	var logged bytes.Buffer
 	log.SetOutput(&logged)
 	defer log.SetOutput(os.Stderr)
@@ -272,10 +257,11 @@ func TestUpstreamCannotFloodLogsAndErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(2 * mappingRefreshInterval)
-	bad, _ := newTestMapper(t, `[{"type":`+huge+`}]`, WithMappingCachePath(cachePath), clock)
+	bad, _ := newTestMapper(t, `[{"anilist_id":`+huge+`}]`, WithMappingCachePath(cachePath), clock)
 	if _, err := bad.Lookup(t.Context(), "series", ids); err != nil {
 		t.Fatal(err)
 	}
+	waitForRefresh(bad)
 	if logged.Len() == 0 || logged.Len() > 1024 {
 		t.Fatalf("a failed refresh logged %d bytes, want at most 1024", logged.Len())
 	}

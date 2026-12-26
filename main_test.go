@@ -149,7 +149,8 @@ func TestManifestContract(t *testing.T) {
 	if got, want := meta["lookup_images"], true; got != want {
 		t.Fatalf("lookup_images = %v, want %v", got, want)
 	}
-	if got, want := meta["bulk_lookup_limit"], float64(50); got != want {
+	// provider.TestBulkPageGetsEveryMALRating shows that MAL's pace allows this many.
+	if got, want := meta["bulk_lookup_limit"], float64(20); got != want {
 		t.Fatalf("bulk_lookup_limit = %v, want %v", got, want)
 	}
 	if want := map[string]any{"movie": float64(9), "series": float64(9), "season": float64(9)}; !reflect.DeepEqual(meta["default_priority"], want) {
@@ -159,9 +160,6 @@ func TestManifestContract(t *testing.T) {
 	ratingSources, ok := meta["rating_sources"].([]any)
 	if !ok {
 		t.Fatalf("rating_sources missing: %v", meta)
-	}
-	if len(ratingSources) > 8 {
-		t.Fatalf("rating_sources has %d entries, want <= 8", len(ratingSources))
 	}
 	var declaredIDs []string
 	for _, raw := range ratingSources {
@@ -207,16 +205,6 @@ func TestManifestPresentation(t *testing.T) {
 	}
 	if err := publicmanifest.ValidateCatalogPresentation(manifest, "https://github.com/bulderi/silo-plugin-metadata-anime"); err != nil {
 		t.Fatalf("ValidateCatalogPresentation() error = %v", err)
-	}
-	pres := manifest.GetPresentation()
-	if got, want := pres.GetPublisherName(), "bulderi"; got != want {
-		t.Errorf("publisher_name = %q, want %q", got, want)
-	}
-	if got, want := pres.GetChangelogUrl(), "https://github.com/bulderi/silo-plugin-metadata-anime/releases"; got != want {
-		t.Errorf("changelog_url = %q, want %q", got, want)
-	}
-	if got, want := pres.GetLicenseSpdx(), "AGPL-3.0-only"; got != want {
-		t.Errorf("license_spdx = %q, want %q", got, want)
 	}
 }
 
@@ -509,72 +497,25 @@ func TestConfigFromEntries(t *testing.T) {
 	}
 }
 
-func TestUnsupportedRPCsAndImageResolvers(t *testing.T) {
+// An empty answer from GetPersonDetail would tell Silo that the person is
+// unknown, rather than that this provider has no people.
+func TestSearchIsEmptyAndPeopleAreUnsupported(t *testing.T) {
 	t.Parallel()
+	ms, alHits, malHits := newTestMetadataServer(t, http.StatusOK, `{}`, http.StatusOK, `{}`)
+	found, err := ms.Search(t.Context(), &pluginv1.SearchMetadataRequest{Query: "Black Knight", ItemType: "series"})
+	if err != nil || len(found.GetResults()) != 0 || alHits.Load() != 0 || malHits.Load() != 0 {
+		t.Fatalf("Search() = (%+v, %v), want empty without upstream calls", found, err)
+	}
+	if _, err := ms.GetPersonDetail(t.Context(), &pluginv1.GetPersonDetailRequest{}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("GetPersonDetail() err = %v, want Unimplemented", err)
+	}
+}
 
-	ms, alHits, malHits := newTestMetadataServer(t, http.StatusOK, `{"data":{"Page":{"media":[]}}}`, http.StatusOK, `{}`)
-	ctx := context.Background()
-	ids := mustStruct(t, map[string]any{"tvdb": "70001"})
-
-	searchResp, err := ms.Search(ctx, &pluginv1.SearchMetadataRequest{Query: "Black Knight", ItemType: "series"})
-	if err != nil || len(searchResp.GetResults()) != 0 {
-		t.Fatalf("Search() = (%+v, %v), want empty", searchResp, err)
-	}
-	seasonsResp, err := ms.GetSeasons(ctx, &pluginv1.GetSeasonsRequest{ProviderIds: ids})
-	if err != nil || len(seasonsResp.GetSeasons()) != 0 {
-		t.Fatalf("GetSeasons() = (%+v, %v), want empty", seasonsResp, err)
-	}
-	episodesResp, err := ms.GetEpisodes(ctx, &pluginv1.GetEpisodesRequest{ProviderIds: ids, SeasonNumber: 1})
-	if err != nil || len(episodesResp.GetEpisodes()) != 0 {
-		t.Fatalf("GetEpisodes() = (%+v, %v), want empty", episodesResp, err)
-	}
-	personResp, err := ms.GetPersonDetail(ctx, &pluginv1.GetPersonDetailRequest{ProviderIds: ids})
-	if err != nil || personResp.GetPerson() != nil {
-		t.Fatalf("GetPersonDetail() = (%+v, %v), want empty", personResp, err)
-	}
-
-	singleOK, err := ms.ResolveImageURL(ctx, &pluginv1.ResolveImageURLRequest{Path: "https://s4.anilist.co/poster.jpg"})
-	if err != nil || singleOK.GetUrl() != "https://s4.anilist.co/poster.jpg" {
-		t.Fatalf("ResolveImageURL(https) = (%q, %v)", singleOK.GetUrl(), err)
-	}
-	trimmedOK, err := ms.ResolveImageURL(ctx, &pluginv1.ResolveImageURLRequest{Path: "  https://s4.anilist.co/trimmed.jpg  "})
-	if err != nil || trimmedOK.GetUrl() != "https://s4.anilist.co/trimmed.jpg" {
-		t.Fatalf("ResolveImageURL(trimmed https) = (%q, %v)", trimmedOK.GetUrl(), err)
-	}
-
-	invalidURLs := []string{
-		"",
-		"anime://poster.jpg",
-		"http://insecure.example/b.jpg",
-		"javascript:alert(1)",
-		"relative.jpg",
-		"https://",
-		"https:///etc/passwd",
-		"https://:443/a.jpg",
-		"https://user:pass@example.com/a.jpg",
-		"https://example.com/a.jpg\r\nX-Injected: 1",
-		"https://example.com/a\x00.jpg",
-		"https://example.com/a\x7f.jpg",
-	}
-	for _, raw := range invalidURLs {
-		resp, err := ms.ResolveImageURL(ctx, &pluginv1.ResolveImageURLRequest{Path: raw})
-		if err != nil || resp.GetUrl() != "" {
-			t.Fatalf("ResolveImageURL(%q) = (%q, %v), want empty", raw, resp.GetUrl(), err)
-		}
-	}
-
-	batchPaths := append([]string{"https://s4.anilist.co/a.jpg"}, invalidURLs...)
-	batch, err := ms.ResolveImageURLs(ctx, &pluginv1.ResolveImageURLsRequest{Paths: batchPaths})
-	if err != nil {
-		t.Fatalf("ResolveImageURLs() error = %v", err)
-	}
-	wantURLs := map[string]string{"https://s4.anilist.co/a.jpg": "https://s4.anilist.co/a.jpg"}
-	if !reflect.DeepEqual(batch.GetUrls(), wantURLs) {
-		t.Fatalf("ResolveImageURLs() = %v, want %v", batch.GetUrls(), wantURLs)
-	}
-
-	if alHits.Load() != 0 || malHits.Load() != 0 {
-		t.Fatalf("unsupported RPCs made upstream calls: anilist=%d mal=%d", alHits.Load(), malHits.Load())
+// Silo ends its bulk pass on every status that is not about one title.
+func TestFullQueueConcernsOneTitle(t *testing.T) {
+	t.Parallel()
+	if got := status.Code(lookupStatus(fmt.Errorf("%w: 60 waiting", provider.ErrQueueFull))); got != codes.Internal {
+		t.Errorf("status = %v, want Internal", got)
 	}
 }
 

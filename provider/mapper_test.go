@@ -139,7 +139,9 @@ func newTestMapper(t *testing.T, body string, opts ...MapperOption) (*IDMapper, 
 		WithMappingMinEntries(1),
 	}
 	baseOpts = append(baseOpts, opts...)
-	return testMapper(baseOpts...), &hits
+	mapper := testMapper(baseOpts...)
+	t.Cleanup(func() { waitForRefresh(mapper) })
+	return mapper, &hits
 }
 
 func TestIDMapperSeriesLookupAndMultiSeasonSorting(t *testing.T) {
@@ -310,6 +312,7 @@ func TestIDMapperETag304Refresh(t *testing.T) {
 	if err != nil || len(res.Entries) != 3 {
 		t.Fatalf("post-304 Lookup = (%+v, %v), want 3 cached entries", res, err)
 	}
+	waitForRefresh(mapper)
 	if !sawIfNone.Load() {
 		t.Fatal("expected If-None-Match header on refresh")
 	}
@@ -379,6 +382,7 @@ func TestIDMapperDiskCacheLoadAndStaleFallback(t *testing.T) {
 	if err != nil || res.Primary().AniListID != 2100 {
 		t.Fatalf("mapper3 Lookup with stale fallback = (%+v, %v), want AniListID 2100", res, err)
 	}
+	waitForRefresh(mapper3)
 	if failHits.Load() != 1 {
 		t.Fatalf("stale disk cache refresh hits = %d, want 1", failHits.Load())
 	}
@@ -430,6 +434,7 @@ func TestIDMapperPersistsETagAcrossRestartsAndTouchesOn304(t *testing.T) {
 	if res, err := m2.Lookup(ctx, "movie", map[string]string{"tmdb": "90100"}); err != nil || res.Primary().AniListID != 2100 {
 		t.Fatalf("m2 Lookup after restart = (%+v, %v)", res, err)
 	}
+	waitForRefresh(m2)
 	if !sawETag.Load() {
 		t.Fatal("expected restarted mapper to send persisted ETag in If-None-Match")
 	}
