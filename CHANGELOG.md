@@ -3,6 +3,22 @@
 Notable changes to Anime Metadata (AniList & MAL) for Silo. Versions follow
 `version` in `manifest.json`, and each release is tagged `v<version>`.
 
+## 1.1.3 — 2026-12-26
+
+- Lookups no longer wait while the anime ID map is updated. The older map answers
+  at once and the new one is downloaded in the background.
+- With a MyAnimeList source enabled, bulk enrichment could stop making progress
+  or save titles without a MyAnimeList rating. Silo now looks up 20 titles at a
+  time instead of 50, which is what MyAnimeList's pace allows.
+- An unusable answer from MyAnimeList no longer discards what AniList supplied.
+- Series status and the last air date no longer come from an earlier season than
+  the last one. They stay empty when the end is not known.
+- A later season's poster can no longer become the poster of the series.
+- Dailymotion trailers are gone, because Silo never shows them. They also hid the
+  YouTube trailer from MyAnimeList.
+- Silo no longer records a person as not found because of this plugin.
+- The MAL Client ID is removed from error messages however a server encodes it.
+
 ## 1.1.2 — 2026-12-23
 
 - Limited how much memory and processing time a faulty or manipulated answer
