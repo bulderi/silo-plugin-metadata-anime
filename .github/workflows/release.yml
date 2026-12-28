@@ -10,6 +10,10 @@ on:
 
 permissions: {}
 
+env:
+  # The only line that differs between the bulderi plugin repositories.
+  PLUGIN_NAME: Anime Metadata
+
 concurrency:
   group: plugin-release
   cancel-in-progress: false
@@ -83,7 +87,7 @@ jobs:
       - guard
       - checks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
     outputs:
@@ -263,7 +267,7 @@ jobs:
           set -euo pipefail
           gh release create "$TAG" dist/plugin-* dist/checksums.txt \
             dist/plugin.sigstore.json dist/index.json \
-            --verify-tag --title "Anime Metadata ${VERSION}" --notes-file "$RUNNER_TEMP/notes.md"
+            --verify-tag --title "${PLUGIN_NAME} ${VERSION}" --notes-file "$RUNNER_TEMP/notes.md"
 
   install-index:
     needs:
